@@ -1,15 +1,18 @@
 //! Shared HDR lightmap plumbing used by every bake path and every loader.
 //!
-//! A lightmap texel is *outgoing radiance in lightmap units*: linear RGB where
-//! `1.0` means "this surface shows its full base colour". The runtime toon
-//! shaders do nothing but sample this, band it, and multiply by base colour,
-//! so every light source — sun, ambient×AO, terrain bounce and every placed
-//! point/spot light — has to be folded in here at bake time. The full model
-//! and its units are written up in `docs/LIGHTING.md`. Texels are HDR (f16) so overlapping
-//! lights can exceed 1.0 without clipping on disk; the shader clamps when it
-//! bands.
+//! A lightmap texel is *outgoing radiance in lightmap units* — linear RGB
+//! where `1.0` means "this surface shows its full base colour" — split in two
+//! (v14): **RGB holds everything except the direct sun** (indirect bounce,
+//! ambient×AO, every placed point/spot light) and **A holds the sun term**,
+//! `ndotl × visibility` in `[0, 1]`. The toon shaders resolve it as
+//! `rgb + scene.sun_rgb * a` ([`resolve_texel`] is the CPU mirror),
+//! band it and multiply by base colour. Keeping the sun's *colour* out of the
+//! texture is what lets the sun change at runtime without a rebake — the
+//! first step towards a baked day/night cycle; the bounce still carries the
+//! sun it was baked under. Texels are HDR (f16) so overlapping lights can
+//! exceed 1.0 without clipping on disk; the shader clamps when it bands.
 //!
-//! On disk: OpenEXR, f16 RGB, ZIP16. [`LIGHTMAP_FORMAT_VERSION`] is part of
+//! On disk: OpenEXR, f16 RGBA, ZIP16. [`LIGHTMAP_FORMAT_VERSION`] is part of
 //! the file name, so a bake from an older lighting model is never loaded by
 //! mistake — the surface just looks unbaked and [`warn_stale_lightmaps`]
 //! says why.
@@ -73,7 +76,13 @@ use crate::game::world::terrain::storage::EnvironmentData;
 ///     as the terrain and probe bakes already did. Object texels sitting at
 ///     ground level — a building floor, a prop on a slope — were having the
 ///     sun and every local light killed on the DDA's first step.
-pub const LIGHTMAP_FORMAT_VERSION: u32 = 13;
+/// - v13: a terrain hit re-emits the painted ground's colour (the bounce
+///   albedo follows the paint map).
+/// - v14: the direct sun moves out of RGB into **alpha** as the bare term
+///   `ndotl × visibility`; RGB keeps indirect + ambient×AO + placed lights.
+///   The shader multiplies by the scene's `sun_rgb`, so the sun's colour and
+///   intensity are runtime settings for lightmapped geometry.
+pub const LIGHTMAP_FORMAT_VERSION: u32 = 14;
 
 pub(crate) fn lightmap_file_name(stem: &str) -> String {
     format!("{stem}_lightmap.v{LIGHTMAP_FORMAT_VERSION}.exr")
@@ -316,19 +325,22 @@ impl BakeLighting {
         }
     }
 
-    /// Sun + ambient radiance for one texel.
+    /// One lightmap texel: `rgb` = indirect + ambient×AO + placed lights,
+    /// `a` = the direct sun term `ndotl × shadow`, with the sun's colour left
+    /// for the shader ([`resolve_texel`]).
     ///
     /// `shadow` is sun visibility (0 or 1), `ao` the unoccluded hemisphere
-    /// fraction, and `bounce` indirect radiance already scaled by
-    /// `BakeConfig::bounce_strength`. AO shapes only the ambient term: direct
+    /// fraction, `bounce` indirect radiance already scaled by
+    /// `BakeConfig::bounce_strength`, and `lights` the summed placed lights
+    /// ([`Self::local_lights`]). AO shapes only the ambient term: direct
     /// sunlight is already attenuated by real shadow rays, and darkening it
     /// again with AO double-counts occlusion.
     ///
     /// `bounce` is a colour, not a scalar times `sun_rgb`: indirect light
     /// carries placed lights too, and a lamp's colour is its own.
     #[inline]
-    pub fn sun_and_ambient(&self, ndotl: f32, shadow: f32, ao: f32, bounce: Vec3) -> Vec3 {
-        self.sun_rgb * (ndotl * shadow) + bounce + self.ambient_rgb * ao
+    pub fn texel(&self, ndotl: f32, shadow: f32, ao: f32, bounce: Vec3, lights: Vec3) -> Vec4 {
+        (bounce + self.ambient_rgb * ao + lights).extend(ndotl * shadow)
     }
 
     /// Summed contribution of every placed light at a point.
@@ -387,16 +399,30 @@ impl BakeLighting {
     }
 }
 
+/// What a shader makes of a stored texel under a given sun: `rgb + sun_rgb * a`
+/// — the CPU mirror of `toon_lighting.wesl` / `terrain_toon.wesl`. Nothing at
+/// runtime resolves on the CPU (the GPU does it per fragment); the tests and
+/// the lightmap diagnostics do.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub fn resolve_texel(texel: Vec4, sun_rgb: Vec3) -> Vec3 {
+    texel.truncate() + sun_rgb * texel.w
+}
+
 // ============================================================================
 // Texel buffer
 // ============================================================================
 
-/// A square HDR lightmap held as `f32` RGB while it is being baked, blurred,
-/// or dilated. Converted to f16 only at the edges (GPU upload, EXR).
+/// A square HDR lightmap held as `f32` RGBA while it is being baked, blurred,
+/// or dilated — RGB radiance without the sun, A the sun term (see the module
+/// doc). Converted to f16 only at the edges (GPU upload, EXR). Blur and
+/// dilation treat the four channels alike, which is exactly right: a box blur
+/// is linear, so blurring the sun term and scaling by `sun_rgb` afterwards
+/// gives the same penumbra the old pre-multiplied RGB had.
 pub struct LightmapBuffer {
     pub res: usize,
     /// Row-major, `res × res`.
-    pub texels: Vec<Vec3>,
+    pub texels: Vec<Vec4>,
 }
 
 /// The texel grid a terrain chunk is baked on: its `res × res` lightmap plus
@@ -491,7 +517,7 @@ impl LightmapBuffer {
     pub fn new(res: usize) -> Self {
         Self {
             res,
-            texels: vec![Vec3::ZERO; res * res],
+            texels: vec![Vec4::ZERO; res * res],
         }
     }
 
@@ -507,21 +533,19 @@ impl LightmapBuffer {
             .iter()
             .map(|px| {
                 let ch = |i: usize| f16::from_le_bytes([px[i], px[i + 1]]).to_f32();
-                Vec3::new(ch(0), ch(2), ch(4))
+                Vec4::new(ch(0), ch(2), ch(4), ch(6))
             })
             .collect();
         Some(Self { res, texels })
     }
 
-    /// `Rgba16Float` texel bytes with alpha fixed at 1.0.
+    /// `Rgba16Float` texel bytes, all four channels.
     pub fn to_rgba16_bytes(&self) -> Vec<u8> {
-        let one = f16::ONE.to_le_bytes();
         let mut out = Vec::with_capacity(self.texels.len() * 8);
         for t in &self.texels {
-            out.extend_from_slice(&f16::from_f32(t.x).to_le_bytes());
-            out.extend_from_slice(&f16::from_f32(t.y).to_le_bytes());
-            out.extend_from_slice(&f16::from_f32(t.z).to_le_bytes());
-            out.extend_from_slice(&one);
+            for c in t.to_array() {
+                out.extend_from_slice(&f16::from_f32(c).to_le_bytes());
+            }
         }
         out
     }
@@ -612,7 +636,7 @@ impl LightmapBuffer {
         // texels and leaves uncovered ones untouched, so the mask survives
         // both passes. Each output texel is a pure function of the previous
         // buffer, so both passes parallelise the way the bakers do.
-        let blur_axis = |src: &[Vec3], horizontal: bool| -> Vec<Vec3> {
+        let blur_axis = |src: &[Vec4], horizontal: bool| -> Vec<Vec4> {
             (0..n * n)
                 .into_par_iter()
                 .map(|idx| {
@@ -621,7 +645,7 @@ impl LightmapBuffer {
                     }
                     let (row, col) = (idx / n, idx % n);
                     let (lo, hi) = window(if horizontal { col } else { row });
-                    let (mut sum, mut count) = (Vec3::ZERO, 0u32);
+                    let (mut sum, mut count) = (Vec4::ZERO, 0u32);
                     for k in lo..hi {
                         let j = if horizontal { row * n + k } else { k * n + col };
                         if covered(j) {
@@ -662,14 +686,14 @@ impl LightmapBuffer {
             // +x/+y than elsewhere. Computing the whole pass into a fresh
             // buffer gives that for free and makes it parallel, where
             // snapshotting via clone cost two full-buffer copies per pass.
-            let filled: Vec<Option<Vec3>> = (0..(n * n) as usize)
+            let filled: Vec<Option<Vec4>> = (0..(n * n) as usize)
                 .into_par_iter()
                 .map(|idx| {
                     if written[idx] {
                         return None;
                     }
                     let (x, y) = ((idx as i32) % n, (idx as i32) / n);
-                    let mut best = Vec3::ZERO;
+                    let mut best = Vec4::ZERO;
                     let mut any = false;
                     for dy in -1..=1 {
                         for dx in -1..=1 {
@@ -703,7 +727,7 @@ impl LightmapBuffer {
         }
     }
 
-    /// Encode as OpenEXR (f16 RGB, ZIP16) into memory.
+    /// Encode as OpenEXR (f16 RGBA, ZIP16) into memory.
     ///
     /// Encoding is separate from storing because the two platforms store very
     /// differently — native writes bytes to a file, wasm hands them to OPFS
@@ -713,9 +737,11 @@ impl LightmapBuffer {
         use exr::prelude::{Encoding, Image as ExrImage, SpecificChannels, WritableImage};
 
         let res = self.res;
-        let channels = SpecificChannels::rgb(|pos: exr::math::Vec2<usize>| {
-            let t = self.texels[pos.1 * res + pos.0];
-            (f16::from_f32(t.x), f16::from_f32(t.y), f16::from_f32(t.z))
+        let channels = SpecificChannels::rgba(|pos: exr::math::Vec2<usize>| {
+            let [r, g, b, a] = self.texels[pos.1 * res + pos.0]
+                .to_array()
+                .map(f16::from_f32);
+            (r, g, b, a)
         });
         let mut cursor = std::io::Cursor::new(Vec::new());
         ExrImage::from_encoded_channels((res, res), Encoding::SMALL_LOSSLESS, channels)
@@ -736,12 +762,12 @@ impl LightmapBuffer {
             .rgba_channels(
                 |size: exr::math::Vec2<usize>, _channels| LightmapBuffer {
                     res: size.0,
-                    texels: vec![Vec3::ZERO; size.0 * size.1],
+                    texels: vec![Vec4::ZERO; size.0 * size.1],
                 },
                 |buf: &mut LightmapBuffer,
                  pos: exr::math::Vec2<usize>,
-                 (r, g, b, _a): (f32, f32, f32, f32)| {
-                    buf.texels[pos.1 * buf.res + pos.0] = Vec3::new(r, g, b);
+                 (r, g, b, a): (f32, f32, f32, f32)| {
+                    buf.texels[pos.1 * buf.res + pos.0] = Vec4::new(r, g, b, a);
                 },
             )
             .first_valid_layer()
@@ -925,11 +951,44 @@ mod tests {
         let mut buf = LightmapBuffer::new(res);
         for y in 0..res {
             for x in 0..res {
-                // Includes values > 1.0 to prove HDR survives the round trip.
-                buf.texels[y * res + x] = Vec3::new(x as f32 * 0.5, y as f32 * 0.25, 1.5);
+                // Includes values > 1.0 to prove HDR survives the round trip,
+                // and a sun term in alpha that must survive too.
+                buf.texels[y * res + x] =
+                    Vec4::new(x as f32 * 0.5, y as f32 * 0.25, 1.5, (x + y) as f32 / 16.0);
             }
         }
         buf
+    }
+
+    /// The split texel resolves to exactly the one shading equation
+    /// (`docs/LIGHTING.md` §1), and the sun is the only thing in alpha.
+    #[test]
+    fn a_texel_resolves_to_the_shading_equation() {
+        let lighting = BakeLighting {
+            sun_dir: Vec3::Y,
+            sun_rgb: Vec3::new(2.0, 1.5, 1.0),
+            ambient_rgb: Vec3::new(0.1, 0.2, 0.3),
+            lights: Vec::new(),
+        };
+        let (ndotl, shadow, ao) = (0.5, 1.0, 0.75);
+        let bounce = Vec3::new(0.05, 0.04, 0.03);
+        let lights = Vec3::new(0.3, 0.0, 0.0);
+        let texel = lighting.texel(ndotl, shadow, ao, bounce, lights);
+        assert_eq!(texel.w, ndotl * shadow);
+        assert_eq!(
+            texel.truncate(),
+            bounce + lighting.ambient_rgb * ao + lights
+        );
+        let expected =
+            lighting.sun_rgb * (ndotl * shadow) + bounce + lighting.ambient_rgb * ao + lights;
+        assert!(
+            (resolve_texel(texel, lighting.sun_rgb) - expected)
+                .abs()
+                .max_element()
+                < 1e-6
+        );
+        // In shadow the alpha is zero and the sun's colour cannot leak in.
+        assert_eq!(lighting.texel(ndotl, 0.0, ao, bounce, lights).w, 0.0);
     }
 
     #[test]
@@ -1029,9 +1088,9 @@ mod tests {
         assert_eq!(buf.blur(0).texels, buf.texels);
 
         let mut flat = LightmapBuffer::new(5);
-        flat.texels.fill(Vec3::splat(0.3));
+        flat.texels.fill(Vec4::splat(0.3));
         for t in flat.blur(2).texels {
-            assert!((t - Vec3::splat(0.3)).abs().max_element() < 1e-6);
+            assert!((t - Vec4::splat(0.3)).abs().max_element() < 1e-6);
         }
     }
 
@@ -1046,9 +1105,9 @@ mod tests {
             for col in 0..4 {
                 // Left half is cell column 0, right half cell column 1.
                 buf.texels[row * 4 + col] = if col < 2 {
-                    Vec3::splat(1.0)
+                    Vec4::splat(1.0)
                 } else {
-                    Vec3::ZERO
+                    Vec4::ZERO
                 };
             }
         }
@@ -1073,13 +1132,13 @@ mod tests {
     #[test]
     fn blur_cells_ignores_uncovered_texels() {
         let mut buf = LightmapBuffer::new(4);
-        buf.texels.fill(Vec3::splat(1.0));
+        buf.texels.fill(Vec4::splat(1.0));
         let mut written = vec![true; 16];
         // Mark the last column of each 2-wide cell as gutter, and zero it.
         for row in 0..4 {
             for col in [1usize, 3] {
                 written[row * 4 + col] = false;
-                buf.texels[row * 4 + col] = Vec3::ZERO;
+                buf.texels[row * 4 + col] = Vec4::ZERO;
             }
         }
 
@@ -1097,7 +1156,7 @@ mod tests {
                 } else {
                     assert_eq!(
                         out.texels[i],
-                        Vec3::ZERO,
+                        Vec4::ZERO,
                         "uncovered texel ({row},{col}) must be left for dilation"
                     );
                 }
@@ -1118,13 +1177,13 @@ mod tests {
     fn dilate_fills_only_unwritten_neighbours() {
         let mut buf = LightmapBuffer::new(3);
         let mut written = vec![false; 9];
-        buf.texels[4] = Vec3::new(1.0, 0.5, 0.0);
+        buf.texels[4] = Vec4::new(1.0, 0.5, 0.0, 0.25);
         written[4] = true;
-        buf.texels[0] = Vec3::splat(9.0); // unwritten garbage that must be overwritten
+        buf.texels[0] = Vec4::splat(9.0); // unwritten garbage that must be overwritten
         buf.dilate(&mut written, 1);
-        assert_eq!(buf.texels[4], Vec3::new(1.0, 0.5, 0.0));
+        assert_eq!(buf.texels[4], Vec4::new(1.0, 0.5, 0.0, 0.25));
         for (i, texel) in buf.texels.iter().enumerate() {
-            assert_eq!(*texel, Vec3::new(1.0, 0.5, 0.0), "texel {i}");
+            assert_eq!(*texel, Vec4::new(1.0, 0.5, 0.0, 0.25), "texel {i}");
         }
         assert!(written.iter().all(|w| *w));
     }
@@ -1133,7 +1192,7 @@ mod tests {
     /// lets a lit triangle fill the whole gutter around its atlas cell.
     #[test]
     fn dilate_spreads_one_texel_per_pass() {
-        let lit = Vec3::new(0.0, 2.0, 0.0);
+        let lit = Vec4::new(0.0, 2.0, 0.0, 1.0);
         let make = || {
             let mut buf = LightmapBuffer::new(7);
             let mut written = vec![false; 49];
@@ -1145,7 +1204,7 @@ mod tests {
         let (mut one, mut w1) = make();
         one.dilate(&mut w1, 1);
         assert_eq!(one.texels[3 * 7 + 4], lit, "adjacent filled");
-        assert_eq!(one.texels[3 * 7 + 5], Vec3::ZERO, "two away untouched");
+        assert_eq!(one.texels[3 * 7 + 5], Vec4::ZERO, "two away untouched");
 
         let (mut three, mut w3) = make();
         three.dilate(&mut w3, 3);
@@ -1408,6 +1467,7 @@ mod diag {
             .and_then(|v| v.parse().ok())
             .unwrap_or(LIGHTMAP_FORMAT_VERSION);
         let suffix = format!("_lightmap.v{version}.exr");
+        let sun_rgb = world_sun(root);
 
         let collect = |dir: &str| -> Vec<f32> {
             let mut out = Vec::new();
@@ -1428,7 +1488,7 @@ mod diag {
                 out.extend(
                     buf.texels
                         .iter()
-                        .map(|&t| luminance(t))
+                        .map(|&t| luminance(resolve_texel(t, sun_rgb)))
                         .filter(|&l| l > 0.0),
                 );
             }
@@ -1523,15 +1583,30 @@ mod diag {
         }
     }
 
+    /// The sun a world's lightmaps were baked under, from its `world.meta`
+    /// (the default environment's if there is none), so a stored texel can
+    /// be resolved the way the shader does.
+    fn world_sun(root: &std::path::Path) -> Vec3 {
+        use crate::game::world::terrain::storage::parse_world_meta_from_bytes;
+        std::fs::read(root.join("world.meta"))
+            .ok()
+            .and_then(|bytes| parse_world_meta_from_bytes(&bytes).ok())
+            .map(|meta| meta.environment.sun_radiance())
+            .unwrap_or_else(|| EnvironmentData::default().sun_radiance())
+    }
+
     /// Dump a baked lightmap as an ASCII luminance map. Diagnostic only:
-    /// `LIGHTMAP=path cargo test dump_lightmap -- --ignored --nocapture`.
+    /// `LIGHTMAP=path [WORLD=worlds/x] cargo test dump_lightmap -- --ignored --nocapture`
+    /// (`WORLD` supplies the sun the texels are resolved under).
     #[test]
     #[ignore]
     fn dump_lightmap() {
         let path = std::env::var("LIGHTMAP").expect("set LIGHTMAP=<path to .exr>");
         let buf = LightmapBuffer::load_exr(std::path::Path::new(&path)).unwrap();
         let res = buf.res;
-        let lum = |v: Vec3| 0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z;
+        let world = std::env::var("WORLD").unwrap_or_else(|_| "worlds/cafe".into());
+        let sun_rgb = world_sun(std::path::Path::new(&world));
+        let lum = |v: Vec4| luminance(resolve_texel(v, sun_rgb));
 
         let covered: Vec<f32> = buf
             .texels

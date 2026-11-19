@@ -1,9 +1,11 @@
 // Toon fragment shader for placed meshes.
 //
 // All lighting is baked: the lightmap holds outgoing radiance in "lightmap
-// units" (1.0 = full base colour) with the sun, ambient×AO, terrain bounce
-// and every placed point/spot light already folded in. The runtime does no
-// light evaluation at all: sample, band, multiply (see docs/LIGHTING.md).
+// units" (1.0 = full base colour) — ambient×AO, bounce and every placed
+// point/spot light in RGB, and the direct sun's term (`ndotl × visibility`)
+// in alpha, multiplied here by the scene's sun colour so the sun can change
+// without a rebake. Otherwise the runtime does no light evaluation at all:
+// sample, resolve, band, multiply (see docs/LIGHTING.md).
 //
 // Things that move can't carry a lightmap, so they sample the irradiance
 // probe volume instead (`ToonShading.source == 2`): four 3D textures holding
@@ -331,6 +333,12 @@ fn toon_shade(radiance: vec3<f32>, curve: vec4<f32>) -> vec3<f32> {
 // (negative determinant) has its winding — and so `is_front` — reversed.
 // The same normal goes to the edge detector's normal target below, so
 // probe lighting and outlines always describe the same surface.
+// A stored lightmap texel under the scene's current sun: RGB is everything
+// but the direct sun, A the sun term (`BakeLighting::texel`, v14).
+fn lightmap_radiance(lm: vec4<f32>) -> vec3<f32> {
+    return lm.rgb + scene.sun_rgb.rgb * lm.a;
+}
+
 fn facing_normal(world_normal: vec3<f32>, is_front: bool, instance_index: u32) -> vec3<f32> {
     let front = is_front == scene_instance_winds_forward(instance_index);
 @if(TOON_DOUBLE_SIDED)
@@ -360,8 +368,10 @@ fn fragment(
         radiance = probe_radiance(in.world_position.xyz, normalize(facing));
     }
     if (toon.unlit == 0u && toon.source == 1u) {
-@if(VERTEX_UVS_B)
-        radiance = textureSample(lightmap_texture, lightmap_sampler, in.uv_b).rgb;
+@if(VERTEX_UVS_B) {
+        let lm = textureSample(lightmap_texture, lightmap_sampler, in.uv_b);
+        radiance = lightmap_radiance(lm);
+    }
     }
 
     var out: FragmentOutput;

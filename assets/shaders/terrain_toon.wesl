@@ -417,9 +417,12 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
 
     // White = fully lit (unlit debug view / unbaked chunk). The branch tests
     // the uniform directly, so the sample stays in uniform control flow.
+    // The texel is RGB without the direct sun plus the sun term in alpha
+    // (`BakeLighting::texel`, lightmaps v14); the sun's colour is the scene's.
     var radiance = vec3<f32>(1.0);
     if (terrain.use_lightmap == 1u) {
-        radiance = textureSample(lightmap_texture, lightmap_sampler, in.uv_b).rgb;
+        let lm = textureSample(lightmap_texture, lightmap_sampler, in.uv_b);
+        radiance = lm.rgb + scene.sun_rgb.rgb * lm.a;
     }
 
     var shaded = base_color * toon_shade(radiance, scene.curve);

@@ -706,15 +706,15 @@ async fn shade_geometry(
     }
 
     // ── Pass 2: every texel ───────────────────────────────────────────────
-    let mut texels: Vec<Vec3> = vec![Vec3::ZERO; res * res];
+    let mut texels: Vec<Vec4> = vec![Vec4::ZERO; res * res];
     let mut exact_points = 0usize;
     for band_start in (0..res * res).step_by(TEXEL_BAND) {
         let band_end = (band_start + TEXEL_BAND).min(res * res);
-        let band: Vec<(Vec3, bool)> = (band_start..band_end)
+        let band: Vec<(Vec4, bool)> = (band_start..band_end)
             .into_par_iter()
             .map(|idx| {
                 let Some(g) = &geometry[idx] else {
-                    return (Vec3::ZERO, false);
+                    return (Vec4::ZERO, false);
                 };
                 let (dda, origin) = ray_origins(g);
 
@@ -739,9 +739,7 @@ async fn shade_geometry(
                     config.shadow_steps,
                 );
                 let ndotl = g.normal.dot(sun_dir).max(0.0);
-                let mut radiance =
-                    lighting.sun_and_ambient(ndotl, shadow, ao, config.bounce_strength * bounce);
-                radiance += lighting.local_lights(origin, g.normal, |dir, dist| {
+                let lights = lighting.local_lights(origin, g.normal, |dir, dist| {
                     raycast::cast_shadow_ray_segment(
                         dda,
                         origin,
@@ -752,11 +750,13 @@ async fn shade_geometry(
                         config.light_shadow_steps(dist),
                     )
                 });
-                (radiance, exact)
+                let texel =
+                    lighting.texel(ndotl, shadow, ao, config.bounce_strength * bounce, lights);
+                (texel, exact)
             })
             .collect();
-        for (i, (radiance, exact)) in band.into_iter().enumerate() {
-            texels[band_start + i] = radiance;
+        for (i, (texel, exact)) in band.into_iter().enumerate() {
+            texels[band_start + i] = texel;
             exact_points += exact as usize;
         }
         super::pacing::breathe().await;
@@ -1046,11 +1046,11 @@ mod tests {
             let raster = rasterize_geometry(&mesh, &Mat4::IDENTITY, res, margin);
             let mut buf = LightmapBuffer {
                 res,
-                texels: vec![Vec3::ZERO; res * res],
+                texels: vec![Vec4::ZERO; res * res],
             };
             for (i, g) in raster.geometry.iter().enumerate() {
                 if let Some(g) = g {
-                    buf.texels[i] = Vec3::splat(g.world_pos.x);
+                    buf.texels[i] = Vec4::splat(g.world_pos.x);
                 }
             }
             let shaded: Vec<bool> = raster.geometry.iter().map(Option::is_some).collect();

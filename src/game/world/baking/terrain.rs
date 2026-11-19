@@ -204,7 +204,7 @@ pub fn bake_chunk(
     // ── Full-resolution pass ──
     // UV layout: U = x (column), V = y (row).
     // Image data is stored row-major: row ty, column tx.
-    let texels: Vec<Vec3> = (0..padded * padded)
+    let texels: Vec<Vec4> = (0..padded * padded)
         .into_par_iter()
         .map(|i| {
             let tx = i % padded;
@@ -224,12 +224,10 @@ pub fn bake_chunk(
             );
 
             let ndotl = normal.dot(sun_dir).max(0.0);
-            let mut radiance =
-                lighting.sun_and_ambient(ndotl, shadow, ao, config.bounce_strength * bounce);
 
             // Placed point/spot lights, each occluded only by geometry
             // between this texel and the light itself.
-            radiance += lighting.local_lights(mesh_origin, normal, |dir, dist| {
+            let lights = lighting.local_lights(mesh_origin, normal, |dir, dist| {
                 raycast::cast_shadow_ray_segment(
                     origin,
                     mesh_origin,
@@ -241,7 +239,7 @@ pub fn bake_chunk(
                 )
             });
 
-            radiance
+            lighting.texel(ndotl, shadow, ao, config.bounce_strength * bounce, lights)
         })
         .collect();
 

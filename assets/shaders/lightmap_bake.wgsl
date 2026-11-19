@@ -5,7 +5,7 @@
 // surrounding ray-reach region), computes sun shadow, hemisphere AO and
 // indirect bounce, then shades with the same model as `BakeLighting::shade`
 // on the CPU and writes one Rgba16Float texel (packed into a vec2<u32>) to
-// the output storage buffer.
+// the output storage buffer: RGB without the sun, the sun term in A.
 //
 // Bind group layout (group 0):
 //   binding 0 – heightmap  : read-only storage buffer, Vec<f32>
@@ -137,7 +137,9 @@ var<uniform> u: BakeUniforms;
 
 @group(0) @binding(2)
 var<storage, read_write> output: array<vec2<u32>>;
-// One Rgba16Float texel per entry: pack_f16x2(rg), pack_f16x2(b, 1.0).
+// One Rgba16Float texel per entry: pack_f16x2(rg), pack_f16x2(b, sun term).
+// RGB is radiance without the direct sun; A is `ndotl × shadow`, which the
+// toon shaders multiply by the scene's sun colour (BakeLighting::texel).
 
 @group(0) @binding(3)
 var<storage, read> bvh_nodes: array<BvhNode>;
@@ -848,11 +850,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let bounce = compute_bounce(origin, mesh_origin, normal, texel_seed);
 
-    // Same model as BakeLighting::shade on the CPU: AO shapes only the
-    // ambient term; direct sun is attenuated by the shadow ray alone.
-    let sun_rgb     = vec3<f32>(u.sun_r, u.sun_g, u.sun_b);
+    // Same model as BakeLighting::texel on the CPU: AO shapes only the
+    // ambient term; the direct sun is attenuated by the shadow ray alone and
+    // goes to alpha as a bare term — its colour is applied by the toon
+    // shaders at runtime. (`u.sun_*` is still used by `compute_bounce`.)
     let ambient_rgb = vec3<f32>(u.ambient_r, u.ambient_g, u.ambient_b);
-    var radiance = sun_rgb * (ndotl * shadow) + u.bounce_strength * bounce + ambient_rgb * ao;
+    var radiance = u.bounce_strength * bounce + ambient_rgb * ao;
 
     // Placed point/spot lights, each occluded only by geometry between this
     // texel and the light itself.
@@ -860,6 +863,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     output[pixel_idx] = vec2<u32>(
         pack_f16x2(radiance.rg),
-        pack_f16x2(vec2<f32>(radiance.b, 1.0)),
+        pack_f16x2(vec2<f32>(radiance.b, ndotl * shadow)),
     );
 }

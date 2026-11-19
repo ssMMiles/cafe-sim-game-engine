@@ -1,7 +1,7 @@
 # Lighting
 
-Status: **current as of 2026-11-02**, at `LIGHTMAP_FORMAT_VERSION = 12` and
-`WORLD_FORMAT_VERSION = 6`. This is the reference for the whole lighting
+Status: **current as of 2026-11-19**, at `LIGHTMAP_FORMAT_VERSION = 14`,
+`PROBE_FORMAT_VERSION = 14` and `WORLD_FORMAT_VERSION = 9`. This is the reference for the whole lighting
 system: how a light becomes a number at bake time, how that number becomes a
 pixel at runtime, which knob to turn for which problem, and what is still
 wrong with it.
@@ -53,6 +53,19 @@ radiance = sun_rgb * (ndotl * shadow)                     // direct sun
          + ambient_rgb * ao                                // sky, shaped by occlusion
          + Σ_lights  color_i * ndotl_i * atten_i * spot_i * vis_i
 ```
+
+**Since v14 the texel stores that in two parts** (`BakeLighting::texel`):
+RGB holds every term *except* the direct sun, and alpha holds the bare sun
+term `ndotl * shadow` in `[0, 1]`. The toon shaders put it back together per
+fragment as `lm.rgb + scene.sun_rgb * lm.a` (`resolve_texel` is the CPU
+mirror), with `sun_rgb` coming from the scene uniform — so the sun's colour
+and intensity are runtime settings for lightmapped geometry and need no
+rebake. This is the first prerequisite of a baked day/night cycle; the
+caveat is that `bounce` still carries the sun it was baked under (a sunlit
+wall's re-emission is baked into its neighbours' RGB), so dialling the sun
+down at runtime leaves the indirect light where it was. Probes have stored
+the sun's visibility separately since v1 of the probe format (§2.3), so the
+two halves of the system now agree on this too.
 
 | Term | Range | Who computes it | Notes |
 |---|---|---|---|
@@ -251,15 +264,16 @@ already vague by construction (§6.2), so this costs little.
 ### 2.4 Storage
 
 ```
-worlds/{id}/chunks/chunk_X_Y_lightmap.v12.exr
-worlds/{id}/chunks/chunk_X_Y_probes.v13.bin
-worlds/{id}/objects/obj_{id}_{k}_lightmap.v12.exr     # k = sub-mesh index
+worlds/{id}/chunks/chunk_X_Y_lightmap.v14.exr
+worlds/{id}/chunks/chunk_X_Y_probes.v14.bin
+worlds/{id}/objects/obj_{id}_{k}_lightmap.v14.exr     # k = sub-mesh index
 ```
 
-OpenEXR f16 RGB ZIP16 for lightmaps, an rkyv frame for probes. The format
-version is in the **file name**, so an older bake is skipped rather than
-misread, and `warn_stale_lightmaps` says why. Probes have their own
-`PROBE_FORMAT_VERSION` (13): they shared the lightmap version while every
+OpenEXR f16 RGBA ZIP16 for lightmaps (RGB without the sun, the sun term in
+A — §1), an rkyv frame for probes. The format version is in the **file
+name**, so an older bake is skipped rather than misread, and
+`warn_stale_lightmaps` says why. Probes have their own
+`PROBE_FORMAT_VERSION` (14): they shared the lightmap version while every
 change was a lighting-model change that invalidated both, and split off when
 the lattice halved — a change to what a stored cell *index* means, which no
 lightmap texel cares about. A lighting-model change still bumps both. Native
@@ -666,6 +680,8 @@ What changed in the baked data, and why. Bumping
 | 10 | Scenery re-emits bounce, and probe gathering shades a scenery hit by its own normal instead of returning a flat `ambient × 0.5`. An enclosed interior previously received no indirect light at all, and an L1 fit of a constant has no directional term — which is why probe-lit furniture rendered completely flat |
 | 11 | Placed lights re-emit, so a lamp lights the room off the surfaces it falls on. Indirect light became a colour. Object atlases gained a shaded margin around each triangle |
 | 12 | Re-emission includes the sky, through one shared `BakeLighting::reemitted` — the probe gather already did and the lightmap bounce did not. The object bake lifts its heightmap DDA origin 0.5 up, as the other bakers do; object texels at ground level were losing the sun and every local light on the first step |
+| 13 | A terrain hit re-emits the painted ground's colour: the bounce albedo follows the paint map (terrain painting Phase 4) |
+| 14 | The direct sun moves out of RGB into **alpha** as the bare term `ndotl × shadow`; RGB keeps indirect + ambient×AO + placed lights, and the shader multiplies alpha by the scene's `sun_rgb`. The sun's colour and intensity became runtime settings for lightmapped geometry (§1). EXR is RGBA now |
 
 Runtime changes, which need no re-bake:
 

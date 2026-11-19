@@ -427,8 +427,9 @@ Deviations from §5, all deliberate:
   (`legacy::WorldMetadataV4`); the physical intensities are dropped on upgrade
   and the defaults used, since nothing baked ever depended on them. v2 → v5
   still works through the same path.
-- Baked lightmaps are HDR OpenEXR (f16 RGB, ZIP16) carrying *all* lighting —
-  sun, ambient × AO, terrain bounce; point/spot lights follow in later phases.
+- Baked lightmaps are HDR OpenEXR (f16 RGBA, ZIP16) carrying *all* lighting —
+  ambient × AO, bounce and point/spot lights in RGB, the direct sun's term in
+  alpha (v14; the shader applies the scene's sun colour).
   `LIGHTMAP_FORMAT_VERSION` is part of the file name
   (`chunk_X_Y_lightmap.v6.exr`, `obj_{id}_{k}_lightmap.v6.exr` where `k` is
   the sub-mesh index in a pre-order walk of the object's toon meshes); files
