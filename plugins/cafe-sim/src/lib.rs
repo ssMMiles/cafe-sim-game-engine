@@ -108,13 +108,13 @@ pub struct CafeSimPlugin;
 
 /// Asset the editor offers when placing the `cafe-shell` script, so the
 /// shell is a one-click "mesh + binding" entry in the placement catalog.
-const CAFE_SHELL_MESH: &str = "cafe-sim/Cafe.gltf#Scene0";
+const CAFE_SHELL_MESH: &str = "cafe-sim/meshes/Cafe.glb#Scene0";
 
 impl DynamicPlugin for CafeSimPlugin {
     /// Registration only — runs in editor mode too, which is what puts
     /// `cafe-sim/cafe-shell` in the placement catalog while the plugin's
-    /// gameplay systems are stopped. Both scripts are what the `cafe-shell`
-    /// prefab's members carry (see [`cafe_scene`]).
+    /// gameplay systems are stopped. The shell preset is how a level gets its
+    /// cafe (see [`cafe_scene`]).
     fn register(&self, _world: &mut World, registry: &mut ScriptRegistry) {
         registry.register_script(
             PLUGIN_NAME,
@@ -182,7 +182,7 @@ impl DynamicPlugin for CafeSimPlugin {
         // the anchor tracking it regardless, and resolve it *before* the
         // phase hooks so entering `Playing` seats the player against this
         // frame's anchor. Its materials are the level's business, not ours:
-        // they ship inside `Cafe.gltf`.
+        // they ship inside `Cafe.glb`.
         //
         // Phase enter/exit hooks must run before any phase-gated system so
         // newly-spawned UI is queryable this frame and outgoing UI is gone

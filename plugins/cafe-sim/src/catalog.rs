@@ -62,10 +62,10 @@ pub const CATALOG: &[CategoryDef] = &[
         name: "Surfaces",
         pieces: &[PieceDef {
             name: "Table",
-            asset_path: "cafe-sim/tabletop-baked/Mesh_0.gltf#Scene0",
+            asset_path: "cafe-sim/meshes/Tabletop.glb#Scene0",
             kind: PieceKind::Decoration,
             color: [0.25, 0.45, 0.85],
-            tint: false,
+            tint: true,
             footprint: (1, 1),
             facing: Turn::None,
         }],
@@ -75,20 +75,21 @@ pub const CATALOG: &[CategoryDef] = &[
         pieces: &[
             PieceDef {
                 name: "Countertop",
-                asset_path: "cafe-sim/Counter.gltf#Scene0",
+                asset_path: "cafe-sim/meshes/Tabletop.glb#Scene0",
                 kind: PieceKind::Countertop,
                 color: [0.30, 0.70, 0.35],
-                tint: false,
+                tint: true,
                 // A setpiece: three cells long. The placeholder mesh is one
                 // cell wide and sits on the middle one until the real
                 // counter lands.
                 footprint: (3, 1),
-                // Authored facing the door; serve from the room side.
-                facing: Turn::Half,
+                // The placeholder is symmetric; a real counter authored
+                // facing the door rests at `Half` so it serves room-side.
+                facing: Turn::None,
             },
             PieceDef {
                 name: "Coffee Machine",
-                asset_path: "cafe-sim/Tabletop.glb#Scene0",
+                asset_path: "cafe-sim/meshes/Tabletop.glb#Scene0",
                 kind: PieceKind::CoffeeMachine,
                 color: [0.80, 0.25, 0.25],
                 tint: true,
@@ -97,7 +98,7 @@ pub const CATALOG: &[CategoryDef] = &[
             },
             PieceDef {
                 name: "Garbage Can",
-                asset_path: "cafe-sim/Tabletop.glb#Scene0",
+                asset_path: "cafe-sim/meshes/Tabletop.glb#Scene0",
                 kind: PieceKind::GarbageCan,
                 color: [0.08, 0.08, 0.10],
                 tint: true,

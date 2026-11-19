@@ -1,12 +1,12 @@
 //! The cafe shell: the level entity everything in this plugin is anchored to.
 //!
-//! The shell is **level data**, authored in the editor as the `cafe-shell`
-//! prefab (`assets/prefabs/cafe-shell.prefab`): a group holding the shell
-//! mesh (`Cafe.gltf`, carrying the `cafe-sim/cafe-shell` script) and a
-//! "Player Spawn" empty (carrying `cafe-sim/spawn-point`). Place one instance
-//! per level from the Assets tab's prefab entries. The host hydrates the two
-//! bindings into [`CafeShell`] and [`CafeSpawnPoint`] markers, in both editor
-//! and gameplay mode, and this plugin only ever *reads* them:
+//! The shell is **level data**, authored in the editor: the "Cafe Shell"
+//! preset in the Assets tab places `Cafe.glb` (the whole building: walls,
+//! floor, roof) with the `cafe-sim/cafe-shell` script attached, and an
+//! optional Empty carrying `cafe-sim/spawn-point` says where the player
+//! starts. The host hydrates the two bindings into [`CafeShell`] and
+//! [`CafeSpawnPoint`] markers, in both editor and gameplay mode, and this
+//! plugin only ever *reads* them:
 //!
 //! - [`sync_cafe_anchor`] measures the shell — where it is, how it is turned
 //!   and scaled, and how big its floor is — into [`CafeAnchor`], which every
@@ -17,12 +17,11 @@
 //! - [`player_start`] picks where the player stands when play begins: the
 //!   spawn point if the level has one, else outside the shell's own door.
 //!
-//! The markers, not the prefab, are what the plugin looks for. A prefab
-//! instance is the convenient way to author them together and keep every
-//! level's shell in step, but a hand-placed shell mesh with the binding
-//! attached (the catalog preset) works identically, and so does an unpacked
-//! instance. The plugin cannot see prefab-ness — the engine keeps that on the
-//! host side — and does not need to.
+//! The markers are what the plugin looks for, not any particular way of
+//! authoring them: the preset, a hand-placed mesh with the binding attached
+//! in the inspector, or a prefab wrapping both work identically. The plugin
+//! cannot see prefab-ness — the engine keeps that on the host side — and does
+//! not need to.
 //!
 //! History: the shell used to be spawned here, by plugin code, every time
 //! gameplay started. That stopped working once plugins became inactive in
@@ -30,7 +29,7 @@
 //! lightmap bakes, where it is the main occluder in the scene. A later
 //! `dress_cafe_shell` system assigned the shell's materials at runtime,
 //! which was wrong twice over (white in the editor; plugin state written
-//! onto a level entity that nothing unwinds on unload). `Cafe.gltf` carries
+//! onto a level entity that nothing unwinds on unload). `Cafe.glb` carries
 //! its own materials now. See `docs/PLUGIN_LEVEL_ENTITY_CONTRACT.md`.
 
 use bevy::{camera::primitives::Aabb, log, math::Affine3A, prelude::*};
@@ -205,7 +204,7 @@ pub fn sync_cafe_anchor(
         if !*warned_missing {
             *warned_missing = true;
             log::warn!(
-                "[cafe-sim] no cafe shell in this level — place the `cafe-shell` prefab from \
+                "[cafe-sim] no cafe shell in this level — place the Cafe Shell preset from \
                  the editor's Assets tab and save with Shift+S. Gameplay waits until one is \
                  found."
             );
@@ -275,6 +274,7 @@ fn yaw_of(forward: Vec3) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grid::{DEFAULT_DEPTH, DEFAULT_WIDTH};
     use std::f32::consts::FRAC_PI_2;
 
     #[test]
@@ -320,18 +320,19 @@ mod tests {
         );
     }
 
-    /// The one that matters: `Cafe.gltf`'s floor is a unit quad on a node
-    /// scaled 10 × 6, and that has to come out as the 20 × 12 grid the game
-    /// was written against.
+    /// The one that matters: `Cafe.glb`'s `Floor` is a 5 × 5 quad at the
+    /// origin on an unscaled node, and that has to come out as the
+    /// [`DEFAULT_WIDTH`] × [`DEFAULT_DEPTH`] grid the plugin assumes before
+    /// measuring.
     #[test]
-    fn the_shipped_floor_node_measures_as_a_20_by_12_grid() {
+    fn the_shipped_floor_node_measures_as_the_default_grid() {
         let mut bounds = Bounds::default();
         bounds.add_aabb(
-            &Aabb::from_min_max(Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 0.0, 1.0)),
-            Affine3A::from_scale(Vec3::new(10.0, 1.0, 6.0)),
+            &Aabb::from_min_max(Vec3::new(-2.5, 0.0, -2.5), Vec3::new(2.5, 0.0, 2.5)),
+            Affine3A::IDENTITY,
         );
         let plan = bounds.plan(Surface::Top);
-        assert_eq!((plan.width, plan.depth), (20, 12));
+        assert_eq!((plan.width, plan.depth), (DEFAULT_WIDTH, DEFAULT_DEPTH));
         assert_eq!(plan.center, Vec3::ZERO);
     }
 

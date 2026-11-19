@@ -6,7 +6,7 @@
 //! the shell's own local space, and [`CafeAnchor`] carries the shell→world
 //! transform that every coordinate passes through.
 //!
-//! Its size is measured from the shell, not hardcoded: `Cafe.gltf` has a node
+//! Its size is measured from the shell, not hardcoded: `Cafe.glb` has a node
 //! named [`FLOOR_NODE`] whose footprint is the floor the player walks on, and
 //! [`FloorPlan::fit`] lays out as many whole cells as fit inside it. Swap the
 //! shell for a bigger room and the grid grows to match.
@@ -46,10 +46,10 @@ pub const PIECE_SCALE: f32 = 0.5;
 /// [`crate::cafe_scene::measure_floor`].
 pub const FLOOR_NODE: &str = "Floor";
 
-/// Footprint used until a shell has been measured: `Cafe.gltf`'s floor is a
-/// unit quad scaled 10 × 6, i.e. 20 × 12 cells.
-pub const DEFAULT_WIDTH: i32 = 20;
-pub const DEFAULT_DEPTH: i32 = 12;
+/// Footprint used until a shell has been measured: `Cafe.glb`'s floor is a
+/// 5 × 5 quad, i.e. 5 × 5 cells at the shell's own scale.
+pub const DEFAULT_WIDTH: i32 = 5;
+pub const DEFAULT_DEPTH: i32 = 5;
 
 /// How far beyond the grid's front (+Z) edge the entrance line sits, in cells.
 const DOOR_MARGIN: f32 = 1.0;
@@ -381,8 +381,8 @@ impl CafeAnchor {
     /// grid on the entrance side, so saved furniture can never end up beneath
     /// the player.
     ///
-    /// Half a cell *beyond* the door line, not short of it: `Cafe.gltf`'s
-    /// front wall stands 0.25 outside the floor edge, which is inside the
+    /// Half a cell *beyond* the door line, not short of it: `Cafe.glb`'s
+    /// front wall stands 0.3 outside the floor edge, which is inside the
     /// door line, and the player capsule's 0.3 radius would spawn clipped
     /// into it.
     pub fn player_spawn(&self) -> Vec3 {
@@ -481,9 +481,14 @@ mod tests {
         anchor.to_world(anchor.cell_local(i, j))
     }
 
-    /// `Cafe.gltf`'s floor: a unit quad scaled 10 × 6, measured in shell-local
-    /// units.
+    /// `Cafe.glb`'s floor: a 5 × 5 quad, measured in shell-local units.
     fn cafe_floor() -> FloorPlan {
+        FloorPlan::fit(Vec2::new(-2.5, -2.5), Vec2::new(2.5, 2.5), 0.0)
+    }
+
+    /// A roomier 20 × 12 floor for the geometry tests, so cell indices well
+    /// away from the origin stay inside the grid.
+    fn wide_floor() -> FloorPlan {
         FloorPlan::fit(Vec2::new(-10.0, -6.0), Vec2::new(10.0, 6.0), 0.0)
     }
 
@@ -528,7 +533,7 @@ mod tests {
                     .with_rotation(Quat::from_rotation_y(FRAC_PI_2))
                     .with_scale(Vec3::splat(2.0)),
             ),
-            cafe_floor(),
+            wide_floor(),
         )
     }
 
@@ -619,7 +624,7 @@ mod tests {
         // A shell tipped about X: a world-axis-aligned plane test would miss.
         let anchor = CafeAnchor::detached(
             GlobalTransform::from(Transform::from_rotation(Quat::from_rotation_x(0.3))),
-            cafe_floor(),
+            wide_floor(),
         );
         let target = cell_world(&anchor, 5, 5);
         let eye = target + anchor.up() * 6.0 + Vec3::X * 2.0;
@@ -653,7 +658,7 @@ mod tests {
     fn walking_stays_in_the_floor_plane() {
         let anchor = CafeAnchor::detached(
             GlobalTransform::from(Transform::from_rotation(Quat::from_rotation_x(0.3))),
-            cafe_floor(),
+            wide_floor(),
         );
         let start = anchor.above_floor(anchor.cell_local(0, 0), 0.6);
         let target = anchor.above_floor(anchor.cell_local(19, 0), 0.6);
@@ -704,7 +709,7 @@ mod tests {
 
     #[test]
     fn a_footprints_centre_is_the_middle_of_its_cells_and_it_knows_the_edge() {
-        let anchor = CafeAnchor::detached(GlobalTransform::IDENTITY, cafe_floor());
+        let anchor = CafeAnchor::detached(GlobalTransform::IDENTITY, wide_floor());
         let fp = Footprint::at((4, 4), (3, 1), Turn::None);
         assert_eq!(fp.centre_local(&anchor), anchor.cell_local(5, 4));
         assert!(fp.inside(&anchor));

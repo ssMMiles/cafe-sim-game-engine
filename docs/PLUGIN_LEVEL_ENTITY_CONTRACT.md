@@ -49,8 +49,8 @@ If a plugin system exists only to make level geometry look correct, that is
 authoring data living in the wrong place. The symptom is unmistakable: the
 object looks wrong in the editor and only comes right once gameplay starts.
 
-`Cafe.gltf` now carries its own materials — brick walls with a
-`KHR_texture_transform` tiling scale, a tinted floor — so the engine's
+The shell glTF carries its own materials (today `Cafe.glb`, flat-coloured;
+before it, a hand-edited `Cafe.gltf` with tiled brick walls) so the engine's
 `ConvertToToon` dresses the shell as the scene loads, in both modes, with
 `cafe-sim` stopped. `dress_cafe_shell` is deleted.
 

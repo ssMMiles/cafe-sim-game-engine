@@ -75,7 +75,7 @@ const SHELL_FOUND: &str = "Cafe shell found";
 const SHELL_LOADING: &str = "Loading the cafe shell...";
 const SAVES_LOADING: &str = "Reading save files...";
 const SHELL_MISSING: &str =
-    "No cafe shell in this level - place the cafe-shell prefab in the editor (F1) and save";
+    "No cafe shell in this level - place the Cafe Shell preset in the editor (F1) and save";
 
 #[derive(Component, Debug)]
 pub enum MainMenuButton {
