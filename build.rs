@@ -2,47 +2,50 @@
 /// contents of `assets/`.
 ///
 /// One line per asset, pipe-delimited: `kind|name|asset_path`, where `kind`
-/// is `mesh`, `texture` or `audio`:
+/// is `mesh`, `texture` or `audio`. The whole of `assets/` is walked
+/// recursively and files are classified by extension alone, so any layout
+/// works (`meshes/rock/bigrock.gltf`, `cafe-sim/meshes/Bush.glb`, ...):
 ///
-/// - **mesh**: each sub-directory of `assets/meshes/` (except `character/`)
-///   contributes its first `.gltf`/`.glb` as `meshes/{dir}/{file}#Scene0`.
-/// - **texture**: `assets/textures/*.{png,jpg,jpeg}`.
-/// - **audio**: `assets/audio/*.{ogg,wav,mp3}` (directory optional).
+/// - **mesh**: every `.gltf`/`.glb`, as `{path}#Scene0`. A glTF that is the
+///   only one in its directory is named after the directory (the
+///   `meshes/rock/bigrock.gltf` + `.bin` bundle convention); otherwise it is
+///   named by its file stem.
+/// - **texture**: `.png`/`.jpg`/`.jpeg`.
+/// - **audio**: `.ogg`/`.wav`/`.mp3`.
 ///
-/// Prefabs are deliberately *not* listed: they are user-created at runtime
-/// and discovered by the `PrefabLibrary` (directory scan natively, OPFS on
-/// web), so a build-time list would only go stale.
+/// Skipped: [`SKIPPED`] directories (the player character, prefabs, shaders,
+/// heightmaps) and dot-directories. Prefabs are deliberately *not* listed:
+/// they are user-created at runtime and discovered by the `PrefabLibrary`
+/// (directory scan natively, OPFS on web), so a build-time list would only
+/// go stale.
 ///
 /// The manifest is consumed at runtime by `AssetManifestLoader` so that asset
 /// discovery works on platforms (e.g. Cloudflare Pages / WASM) that do not
 /// support filesystem directory listing.
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
+const ASSETS: &str = "assets";
 const MANIFEST: &str = "assets/asset_manifest.manifest";
 /// Pre-manifest-generalisation location; removed so no stale copy lingers.
 const LEGACY_MESH_MANIFEST: &str = "assets/meshes/manifest.manifest";
+/// Paths (relative to `assets/`) never listed in the manifest.
+const SKIPPED: &[&str] = &["meshes/character", "prefabs", "shaders", "heightmaps"];
+
+const MESH_EXTS: &[&str] = &["gltf", "glb"];
+const TEXTURE_EXTS: &[&str] = &["png", "jpg", "jpeg"];
+const AUDIO_EXTS: &[&str] = &["ogg", "wav", "mp3"];
 
 fn main() {
-    for dir in ["assets/meshes", "assets/textures", "assets/audio"] {
-        // Cargo treats a watched path that doesn't exist as always stale, so
-        // watching the optional `assets/audio` made every build re-run this
-        // script and recompile the engine crate. A missing directory is
-        // simply not watched; creating it later needs `touch build.rs`.
-        if Path::new(dir).is_dir() {
-            println!("cargo:rerun-if-changed={dir}");
-        }
-    }
-    stamp_build_commit();
-
+    let root = Path::new(ASSETS);
     let mut lines = String::new();
-    scan_meshes(&mut lines);
-    scan_flat(
-        "texture",
-        "assets/textures",
-        &["png", "jpg", "jpeg"],
-        &mut lines,
-    );
-    scan_flat("audio", "assets/audio", &["ogg", "wav", "mp3"], &mut lines);
+    // Cargo only notices files added to a watched *directory itself*, not to
+    // its sub-directories, so every scanned directory is watched.
+    scan_dir(root, root, &mut lines);
+    stamp_build_commit();
 
     // Leave an unchanged manifest alone, so its mtime only moves with content.
     let unchanged = fs::read_to_string(MANIFEST).is_ok_and(|old| old == lines);
@@ -55,65 +58,65 @@ fn main() {
     println!("cargo:warning=Generated asset manifest with {count} entries");
 }
 
-fn sorted_entries(dir: &Path) -> Vec<fs::DirEntry> {
+/// Lists `dir`'s assets into `lines`, then recurses into its sub-directories.
+fn scan_dir(root: &Path, dir: &Path, lines: &mut String) {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let (dirs, files): (Vec<PathBuf>, Vec<PathBuf>) =
+        sorted_entries(dir).into_iter().partition(|p| p.is_dir());
+
+    let meshes: Vec<&PathBuf> = files.iter().filter(|p| has_ext(p, MESH_EXTS)).collect();
+    let dir_named = meshes.len() == 1 && dir != root;
+    for path in &files {
+        let rel = relative(root, path);
+        let stem = path.file_stem().unwrap().to_string_lossy();
+        if has_ext(path, MESH_EXTS) {
+            let name = if dir_named {
+                dir.file_name().unwrap().to_string_lossy()
+            } else {
+                stem
+            };
+            lines.push_str(&format!("mesh|{name}|{rel}#Scene0\n"));
+        } else if has_ext(path, TEXTURE_EXTS) {
+            lines.push_str(&format!("texture|{stem}|{rel}\n"));
+        } else if has_ext(path, AUDIO_EXTS) {
+            lines.push_str(&format!("audio|{stem}|{rel}\n"));
+        }
+    }
+
+    for sub in dirs {
+        let rel = relative(root, &sub);
+        let hidden = sub
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+        if !hidden && !SKIPPED.contains(&rel.as_str()) {
+            scan_dir(root, &sub, lines);
+        }
+    }
+}
+
+fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
+        println!("cargo:warning=Could not read {}", dir.display());
         return Vec::new();
     };
-    let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    entries
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    paths
 }
 
-fn extension_of(path: &Path) -> String {
+fn has_ext(path: &Path, exts: &[&str]) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
+        .is_some_and(|e| exts.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-fn scan_meshes(lines: &mut String) {
-    let meshes_dir = Path::new("assets/meshes");
-    if !meshes_dir.is_dir() {
-        println!("cargo:warning=Could not read assets/meshes/ — no meshes in the manifest");
-        return;
-    }
-    for dir_entry in sorted_entries(meshes_dir) {
-        let dir_path = dir_entry.path();
-        if !dir_path.is_dir() {
-            continue;
-        }
-        let dir_name = dir_path.file_name().unwrap().to_string_lossy().to_string();
-        if dir_name == "character" {
-            continue;
-        }
-        // One mesh per directory: the first glTF.
-        if let Some(file) = sorted_entries(&dir_path).into_iter().find(|f| {
-            let ext = extension_of(&f.path());
-            ext == "gltf" || ext == "glb"
-        }) {
-            let file_name = file.file_name().to_string_lossy().to_string();
-            lines.push_str(&format!(
-                "mesh|{dir_name}|meshes/{dir_name}/{file_name}#Scene0\n"
-            ));
-        }
-    }
-}
-
-/// Every file with one of `exts` directly inside `dir`, named by its stem.
-fn scan_flat(kind: &str, dir: &str, exts: &[&str], lines: &mut String) {
-    let dir_path = Path::new(dir);
-    let Some(dir_name) = dir_path.file_name().and_then(|n| n.to_str()) else {
-        return;
-    };
-    for entry in sorted_entries(dir_path) {
-        let path = entry.path();
-        if !path.is_file() || !exts.contains(&extension_of(&path).as_str()) {
-            continue;
-        }
-        let file_name = path.file_name().unwrap().to_string_lossy().to_string();
-        let stem = path.file_stem().unwrap().to_string_lossy().to_string();
-        lines.push_str(&format!("{kind}|{stem}|{dir_name}/{file_name}\n"));
-    }
+/// `path` relative to `root`, with `/` separators (asset paths on every OS).
+fn relative(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Expose the commit this binary was built from as `BUILD_COMMIT`, so a perf
