@@ -165,6 +165,14 @@ so no slider position can produce NaN.
 | Crease fade start / end | 40 / 80 m | metres | nearby surface detail vanishes too soon | mid-distance geometry is scribble (creases are surface detail; silhouettes keep the longer fade above) |
 | Auto weight small / large | 0.6 / 1.5 m | metres of mesh size | furniture-sized props look too faint | grass-sized scenery is still too busy |
 | Colour | black, α 1 | linear RGBA | α is opacity | |
+| Surface darken (`surface_darken`) | 0.6 | fraction | lines should read darker against their surface | lines are too heavy on dark materials; 0 = the flat colour above |
+
+**Surface darken** (an experiment, 2026-11-19) draws each line in the colour
+of the surface it sits on, darkened, instead of one flat ink: `line =
+base · (1 − surface_darken)`. Each side of a silhouette takes its own
+surface's colour, so the half of the line on the background darkens the
+background. A multiply alone has nothing to darken on a near-black surface,
+whose lines vanish there.
 
 The style is saved **per user** in `editor_settings.json`, next to the dock
 layout (`editor/ui/persist.rs`: debounced 1 s, flushed on exit to the menu,

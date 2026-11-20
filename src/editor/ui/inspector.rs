@@ -1213,6 +1213,18 @@ fn edges(ui: &mut egui::Ui, style: &mut ResMut<EdgeStyle>) {
                 s.color = rgba.to_rgba_unmultiplied();
             }
             ui.end_row();
+
+            ui.label("Surface darken").on_hover_text(
+                "Above 0 a line is the colour of the surface it sits on, \
+                 darkened by this fraction, instead of the flat colour above. \
+                 Opacity still comes from the colour's alpha. 0 = flat colour.",
+            );
+            ui.add(
+                egui::DragValue::new(&mut s.surface_darken)
+                    .speed(0.01)
+                    .range(0.0..=1.0),
+            );
+            ui.end_row();
         });
         if ui.button("Reset").clicked() {
             s = EdgeStyle::default();

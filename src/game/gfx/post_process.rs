@@ -403,8 +403,12 @@ pub struct EdgeStyle {
     /// overrides the rule. `docs/EDGE_DETECTION.md`.
     pub auto_weight_small: f32,
     pub auto_weight_large: f32,
-    /// Line colour, linear RGBA; alpha is its opacity.
+    /// Line colour, linear RGBA; alpha is its opacity. Ignored for the RGB
+    /// while `surface_darken` is on (alpha still sets opacity).
     pub color: [f32; 4],
+    /// Above 0, lines take the colour of the surface they sit on, darkened
+    /// by this fraction (0.6 = 40% of its brightness). 0: flat `color`.
+    pub surface_darken: f32,
 }
 
 impl Default for EdgeStyle {
@@ -422,6 +426,7 @@ impl Default for EdgeStyle {
             auto_weight_small: 0.6,
             auto_weight_large: 1.5,
             color: [0.0, 0.0, 0.0, 1.0],
+            surface_darken: 0.6,
         }
     }
 }
@@ -447,6 +452,8 @@ pub struct EdgeDetectionSettings {
     pub near: f32,
     /// 0 skips the pass entirely.
     pub enabled: u32,
+    /// `EdgeStyle::surface_darken`, clamped to `[0, 1]`.
+    pub surface_darken: f32,
 }
 
 impl EdgeDetectionSettings {
@@ -469,6 +476,7 @@ impl EdgeDetectionSettings {
             crease_fade_end: style.crease_fade_end.max(crease_fade_start + 0.01),
             near,
             enabled: enabled as u32,
+            surface_darken: style.surface_darken.clamp(0.0, 1.0),
         }
     }
 }
@@ -559,8 +567,10 @@ mod tests {
             auto_weight_small: 0.6,
             auto_weight_large: 1.5,
             color: [0.0, 0.0, 0.0, 1.0],
+            surface_darken: 2.0,
         };
         let s = EdgeDetectionSettings::new(&style, 0.1, true);
+        assert!(s.surface_darken <= 1.0);
         assert!(s.depth_threshold > 0.0 && s.normal_threshold > 0.0);
         assert!(s.softness > 0.0 && s.thickness >= 1.0 && s.grazing_bias >= 0.0);
         assert!(s.fade_end > s.fade_start);

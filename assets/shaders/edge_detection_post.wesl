@@ -30,6 +30,9 @@ struct EdgeSettings {
     crease_fade_end: f32,
     near: f32,
     enabled: u32,
+    // > 0: the line is the pixel's own colour darkened by this fraction
+    // (so an outline follows the surface it sits on); 0: flat `edge_color`.
+    surface_darken: f32,
 }
 
 @group(0) @binding(0) var screen_texture: texture_2d<f32>;
@@ -193,5 +196,13 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     coverage = coverage / f32(constants::MSAA_SAMPLES);
 
     let amount = coverage * settings.edge_color.a;
-    return vec4<f32>(mix(base.rgb, settings.edge_color.rgb, amount), base.a);
+    // Experiment (2026-11-19): a line in the surface's own colour, darkened,
+    // instead of one flat ink. Each side of a silhouette takes its own
+    // surface's colour, so the half on the background darkens the background.
+    // Trap: a multiply alone vanishes on near-black surfaces.
+    var line = settings.edge_color.rgb;
+    if (settings.surface_darken > 0.0) {
+        line = base.rgb * (1.0 - settings.surface_darken);
+    }
+    return vec4<f32>(mix(base.rgb, line, amount), base.a);
 }
