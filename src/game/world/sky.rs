@@ -67,11 +67,14 @@ impl SkyColors {
     /// the toon curve's `white`, the exposure every surface is displayed
     /// through, so the sky and the ground it lights move together when a
     /// world is re-exposed.
-    pub fn from_environment(env: &EnvironmentData) -> Self {
+    /// The sky at day fraction `t` (`engine_api::TimeOfDay`), with the sun
+    /// where the world's arc puts it.
+    pub fn from_environment(env: &EnvironmentData, t: f32) -> Self {
         let exposure = 1.0 / env.toon_curve().white;
-        let ambient = env.ambient_radiance();
-        let sun_rgb = env.sun_radiance();
-        let sun_dir = -env.sun_transform().forward().as_vec3();
+        // The sky dims towards sunrise and sunset with the same factor the
+        // baked ambient term uses (`SunArc::sky_light`).
+        let ambient = env.ambient_radiance() * env.sun_arc().sky_light(t);
+        let (sun_dir, sun_rgb) = env.sun_at(t);
         // How much of the sun is up: 1 well above the horizon, 0 once it has
         // set, so a sun parked under the ground for a night scene does not
         // keep lighting the haze.
@@ -92,7 +95,7 @@ impl SkyColors {
 
 impl Default for SkyColors {
     fn default() -> Self {
-        Self::from_environment(&EnvironmentData::default())
+        Self::from_environment(&EnvironmentData::default(), engine_api::NOON)
     }
 }
 
@@ -157,6 +160,7 @@ pub fn sync_sky_dome(
 /// is first spawned, which can be before or after the world loads.
 pub fn sync_sky_colors(
     terrain_world: Option<Res<TerrainWorld>>,
+    time: Res<engine_api::TimeOfDay>,
     domes: Query<&MeshMaterial3d<SkyDomeMaterial>, With<SkyDomeMarker>>,
     spawned: Query<(), Added<SkyDomeMarker>>,
     mut materials: ResMut<Assets<SkyDomeMaterial>>,
@@ -164,10 +168,10 @@ pub fn sync_sky_colors(
     let Some(world) = terrain_world else {
         return;
     };
-    if !world.is_changed() && spawned.is_empty() {
+    if !world.is_changed() && !time.is_changed() && spawned.is_empty() {
         return;
     }
-    let colors = SkyColors::from_environment(&world.metadata.environment);
+    let colors = SkyColors::from_environment(&world.metadata.environment, time.t);
     for handle in &domes {
         if let Some(mut material) = materials.get_mut(handle.id())
             && material.colors != colors
@@ -192,26 +196,29 @@ mod tests {
     #[test]
     fn the_sky_follows_the_ambient_and_the_sun() {
         let day = SkyColors::default();
-        let night = SkyColors::from_environment(&EnvironmentData {
-            ambient_intensity: 0.02,
-            sun_intensity: 0.0,
-            ..default()
-        });
+        let night = SkyColors::from_environment(
+            &EnvironmentData {
+                ambient_intensity: 0.02,
+                sun_intensity: 0.0,
+                ..default()
+            },
+            engine_api::NOON,
+        );
         assert!(lum4(night.zenith) < lum4(day.zenith) * 0.2, "{night:?}");
         assert!(lum4(night.horizon) < lum4(day.horizon) * 0.2, "{night:?}");
 
         // Same lights, sun below the horizon: the haze it lent the horizon
-        // is gone, the sky colour itself is unchanged.
+        // is gone, and the sky itself has dimmed to its twilight floor.
         let mut set = EnvironmentData::default();
         let rot = Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::new(0.3, 0.5, 0.8).normalize());
         set.sun_rotation = [rot.x, rot.y, rot.z, rot.w];
-        let dusk = SkyColors::from_environment(&set);
+        let dusk = SkyColors::from_environment(&set, engine_api::NOON);
         assert!(
             dusk.sun_dir.y < 0.0,
             "sun should be below the horizon: {dusk:?}"
         );
         assert!(lum4(dusk.horizon) < lum4(day.horizon));
-        assert_eq!(dusk.zenith, day.zenith);
+        assert!((dusk.zenith - day.zenith * engine_api::TWILIGHT_SKY).length() < 1e-6);
     }
 
     /// The sky is displayed through the same exposure as every surface, or
@@ -224,8 +231,8 @@ mod tests {
         let mut darker = base.clone();
         darker.set_toon_curve(curve);
         let (a, b) = (
-            SkyColors::from_environment(&base),
-            SkyColors::from_environment(&darker),
+            SkyColors::from_environment(&base, engine_api::NOON),
+            SkyColors::from_environment(&darker, engine_api::NOON),
         );
         assert!((lum4(b.zenith) * 2.0 - lum4(a.zenith)).abs() < 1e-5);
         assert!((lum4(b.sun) * 2.0 - lum4(a.sun)).abs() < 1e-5);

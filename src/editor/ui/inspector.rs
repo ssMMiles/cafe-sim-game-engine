@@ -837,10 +837,29 @@ fn environment(ui: &mut egui::Ui, panels: &mut Panels) {
     ui.collapsing_header_default_open("Sun", |ui| {
         let (mut azimuth, mut elevation) = sun_angles(&env);
         egui::Grid::new("sun").num_columns(2).show(ui, |ui| {
-            ui.label("Azimuth");
+            ui.label("Time of day").on_hover_text(
+                "Preview only, not saved: 0 = sunrise, 0.5 = noon, 1 = sunset; \
+                 below 0 or above 1 is night. The sun follows the arc set by \
+                 the noon angles below. Shadows stay where they were baked \
+                 (at noon) until the sun-arc bake lands; colour and shading \
+                 follow the sun now. In play a plugin drives this.",
+            );
+            let mut t = panels.time_of_day.t;
+            if ui
+                .add(egui::Slider::new(&mut t, -0.5..=1.5).fixed_decimals(3))
+                .changed()
+            {
+                panels.time_of_day.t = t;
+            }
+            ui.end_row();
+            ui.label("Noon azimuth").on_hover_text(
+                "Where the sun stands at noon (time 0.5). It rises a quarter \
+                 turn before this and sets opposite where it rose. Lightmaps \
+                 are baked with the sun here.",
+            );
             let a = ui.add(egui::DragValue::new(&mut azimuth).speed(1.0).suffix("°"));
             ui.end_row();
-            ui.label("Elevation");
+            ui.label("Noon elevation");
             let e = ui.add(
                 egui::DragValue::new(&mut elevation)
                     .speed(0.5)

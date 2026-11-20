@@ -181,6 +181,21 @@ impl EnvironmentData {
         Vec3::from(self.sun_color) * self.sun_intensity
     }
 
+    /// The sun's path through the day. The authored sun is its **noon**,
+    /// which is also what lightmaps are baked under (`docs/SUN_ARC_PLAN.md`).
+    pub fn sun_arc(&self) -> engine_api::SunArc {
+        engine_api::SunArc::from_noon(-self.sun_transform().forward().as_vec3())
+    }
+
+    /// Direction toward the sun and its radiance (lightmap units) at day
+    /// fraction `t`: the arc's direction, and the authored radiance faded by
+    /// how far the sun is above the horizon. At `NOON` this is exactly the
+    /// authored sun.
+    pub fn sun_at(&self, t: f32) -> (Vec3, Vec3) {
+        let arc = self.sun_arc();
+        (arc.dir(t), self.sun_radiance() * arc.daylight(t))
+    }
+
     /// Ambient colour × intensity in lightmap units — the bakers' sky term
     /// before per-texel ambient occlusion.
     pub fn ambient_radiance(&self) -> Vec3 {

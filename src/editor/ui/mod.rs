@@ -200,6 +200,9 @@ pub struct Panels<'w, 's> {
     /// View-menu terrain debug view (paint layers / auto tiles).
     pub terrain_debug: ResMut<'w, crate::editor::lightmap_toggle::TerrainDebugMode>,
     pub edge_style: ResMut<'w, crate::game::gfx::post_process::EdgeStyle>,
+    /// The inspector's time-of-day preview slider. Not saved; gameplay code
+    /// drives it in play.
+    pub time_of_day: ResMut<'w, engine_api::TimeOfDay>,
     pub atmosphere: ResMut<'w, crate::game::gfx::atmosphere::AtmosphereStyle>,
     pub lod: ResMut<'w, crate::game::world::terrain::lod::TerrainLodSettings>,
     pub streaming: Res<'w, crate::game::world::streaming::ChunkStreamingConfig>,

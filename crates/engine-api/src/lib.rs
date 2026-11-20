@@ -12,6 +12,7 @@ pub use bevy;
 pub mod lifecycle;
 pub mod plugin_files;
 pub mod script;
+pub mod sun_arc;
 pub mod toon_curve;
 pub mod toon_material;
 pub mod unlit_material;
@@ -20,6 +21,7 @@ pub use script::{
     LevelDataHooks, PropDef, PropDefault, PropValue, RegisteredScript, ScriptBinding,
     ScriptBindings, ScriptHydrateFn, ScriptProp, ScriptRegistry, ScriptSchema,
 };
+pub use sun_arc::{BOUNCE_KEY_TIMES, NOON, SunArc, TWILIGHT_SKY, TimeOfDay, bounce_key_weights};
 pub use toon_curve::ToonCurve;
 pub use toon_material::{
     DefaultToonLightmap, ProbeVolumeImages, TOON_DOUBLE_SIDED_DEF, ToonMaterial, ToonMaterialKey,
@@ -88,7 +90,11 @@ pub use unlit_material::{UnlitMaterial, UnlitUniform};
 ///   occluder BVH) and the matching [`ToonMaterialKey`] field.
 /// - 20: [`OutlineWeight`] — per-mesh override of the outline post-process's
 ///   automatic, size-based edge weighting.
-pub const ENGINE_SCRIPTS_ABI_VERSION: u32 = 20;
+/// - 21: [`TimeOfDay`] and [`SunArc`] — the time of day a plugin drives, and
+///   the per-world arc it moves the sun along (`docs/SUN_ARC_PLAN.md`).
+/// - 22: [`ToonMaterial::sun_map`] / [`ToonMaterial::indirect`] and
+///   [`ToonShading::baked`] — the sun-arc bake's extra lightmap layers.
+pub const ENGINE_SCRIPTS_ABI_VERSION: u32 = 22;
 
 /// A plugin exported from a dynamically loaded script dylib.
 ///

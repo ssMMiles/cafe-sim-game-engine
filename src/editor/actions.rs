@@ -22,7 +22,7 @@ use super::world_export::WorldExport;
 use crate::AppState;
 use crate::game::gfx::camera::PlayerCamera;
 use crate::game::world;
-use crate::game::world::baking::BakeMessage;
+use crate::game::world::baking::{AnalyseSunArc, BakeMessage};
 use crate::game::world::objects::{PlacedEntityRecord, PlacedKind, spawn_entity_record};
 use crate::game::world::objects::{PlacedObject, PlacedObjectRegistry};
 use crate::game::world::prefabs::PrefabLibrary;
@@ -40,6 +40,8 @@ use crate::script_host::ReloadRequested;
 pub enum EditorAction {
     Save,
     Bake,
+    /// Run the sun-arc diagnostic on the bake region (`sun_arc_analysis`).
+    AnalyseSunArc,
     /// Write `worlds/{id}.zip` for sharing (`world_export.rs`).
     ExportWorld,
     ReloadPlugins,
@@ -118,6 +120,7 @@ pub fn apply_level_actions(
     mut commands: Commands,
     mut save: MessageWriter<SaveTerrainMessage>,
     mut bake: MessageWriter<BakeMessage>,
+    mut analyse_sun_arc: MessageWriter<AnalyseSunArc>,
     mut reload: ResMut<ReloadRequested>,
     mut app_state: ResMut<NextState<AppState>>,
     mut world_switch: WorldSwitch,
@@ -136,6 +139,10 @@ pub fn apply_level_actions(
             EditorAction::Bake => {
                 info!("Bake requested");
                 bake.write(BakeMessage);
+            }
+            EditorAction::AnalyseSunArc => {
+                info!("Sun arc analysis requested");
+                analyse_sun_arc.write(AnalyseSunArc);
             }
             EditorAction::ExportWorld => {
                 export.request(

@@ -62,6 +62,11 @@ pub struct ToonShading {
     /// 1 = flat unlit debug view (Shift+L). Orthogonal to `source`, so
     /// toggling it never forgets which path the material is on.
     pub unlit: u32,
+    /// 1 once a bake's lightmap, sun map and indirect map are all bound
+    /// ([`ToonMaterial::set_baked_maps`]). 0 shades a lightmapped surface
+    /// flat (its plain base colour), the way an unbaked one always has.
+    pub baked: u32,
+    pub _pad: u32,
 }
 
 impl ToonShading {
@@ -69,6 +74,8 @@ impl ToonShading {
         Self {
             source: source as u32,
             unlit: 0,
+            baked: 0,
+            _pad: 0,
         }
     }
 }
@@ -170,11 +177,11 @@ pub struct ToonMaterial {
     /// it), so sunlight passes through. `docs/TRANSPARENCY_PLAN.md`.
     pub alpha_blend: bool,
 
-    /// Per-instance baked HDR lightmap: outgoing radiance in lightmap units
-    /// where 1.0 shows the full base colour. Sun, ambient×AO, bounce and
-    /// every placed light are folded in at bake time; the shader only
-    /// samples, bands, and multiplies. Defaults to the shared 1×1 white
-    /// texel so the binding is always valid.
+    /// Per-instance baked lightmap, the sharp part: the direct light of every
+    /// placed point/spot light, in lightmap units (1.0 = full base colour).
+    /// The sun and everything indirect live in [`Self::sun_map`] and
+    /// [`Self::indirect`]; the host's `docs/SUN_ARC_PLAN.md` has the layout.
+    /// Defaults to the shared 1×1 white texel so the binding is always valid.
     #[texture(100)]
     #[sampler(101)]
     pub lightmap: Handle<Image>,
@@ -194,6 +201,18 @@ pub struct ToonMaterial {
     pub probe_c2: Handle<Image>,
     #[texture(107, dimension = "3d")]
     pub probe_c3: Handle<Image>,
+
+    /// The sun map: when each texel is lit during the day, as up to four
+    /// `(on, off)` day-fraction intervals, two per array layer. `None`
+    /// (unbaked) binds the fallback; the shader only reads it when
+    /// `shading.baked` is set.
+    #[texture(108, dimension = "2d_array")]
+    pub sun_map: Option<Handle<Image>>,
+    /// The indirect map, three array layers: placed lights' bounce + AO, the
+    /// sky's bounce + key ratio, the sun's bounce (mean over the day's key
+    /// times) + key ratio. Same `None` rule as [`Self::sun_map`].
+    #[texture(109, dimension = "2d_array")]
+    pub indirect: Option<Handle<Image>>,
 }
 
 /// The surface half of the material, as the shader sees it. Mirrors
@@ -251,6 +270,19 @@ impl ToonMaterial {
             probe_c3: probes.c3.clone(),
             ..default()
         }
+    }
+
+    /// Bind a finished bake's three maps and switch baked shading on.
+    pub fn set_baked_maps(
+        &mut self,
+        lightmap: Handle<Image>,
+        sun_map: Handle<Image>,
+        indirect: Handle<Image>,
+    ) {
+        self.lightmap = lightmap;
+        self.sun_map = Some(sun_map);
+        self.indirect = Some(indirect);
+        self.shading.baked = 1;
     }
 
     pub fn with_base_color(mut self, color: impl Into<Color>) -> Self {
@@ -319,6 +351,8 @@ impl Default for ToonMaterial {
             probe_c1: Handle::default(),
             probe_c2: Handle::default(),
             probe_c3: Handle::default(),
+            sun_map: None,
+            indirect: None,
         }
     }
 }

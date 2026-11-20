@@ -14,12 +14,24 @@
 //! data.
 //!
 //! Each probe is L1 spherical harmonics in the *linear* basis, pre-convolved
-//! to irradiance in lightmap units, four RGB coefficients, plus one scalar:
+//! to irradiance in lightmap units, four RGB coefficients, plus the sun's
+//! interval and two time-of-day shares (v15, the sun-arc bake):
 //!
 //! ```text
-//! E(n) = reconstruct(c0, c1..c3, n)                   smooth terms
-//!      + sun_rgb · sun_vis · max(n·sun_dir, 0)         direct sun, exact
+//! E(n, t) = reconstruct(c0, c1..c3, n) · scale(t)          smooth terms
+//!         + sun_rgb(t) · visible(sun, t) · max(n·sun_dir(t), 0)   direct sun
+//! scale(t) = 1 − day + day · ((1 − sun_share) · sky(t) + sun_share · daylight(t))
 //! ```
+//!
+//! `sun` is the one `(on, off)` day-fraction interval the probe sees the sun
+//! in, swept along the arc like a lightmap texel (`sun_sweep`). The L1 part
+//! is the sum of three gathers — placed lights (constant), the sky and the
+//! sun's bounce at noon — and `day` / `sun_share` record how much of its
+//! constant term the last two make up, so the runtime can scale the whole
+//! thing with the time of day. One scale for all coefficients is the
+//! approximation: a probe is coarse enough already that the direction of the
+//! day's share doesn't need its own channels, and keeping to sixteen values
+//! fits the probe volume's four RGBA textures exactly.
 //!
 //! The sun is deliberately **not** in the L1 part. Four coefficients cannot
 //! hold a bright directional lobe and a dim opposite term at once: a lobe
@@ -64,6 +76,7 @@ use rkyv::{Archive, Deserialize, Serialize, rancor::Error as RkyvError};
 use std::path::{Path, PathBuf};
 
 use super::BakeConfig;
+use super::baked::EMPTY_INTERVAL;
 use super::bvh::TriangleBvh;
 use super::lightmap::{BakeLighting, LightmapLocation};
 use super::raycast::{self, BakeHeightCache};
@@ -83,7 +96,10 @@ pub use engine_api::toon_material::{PROBE_CELL_SIZE, probe_cell_centre, probe_ce
 ///
 /// - 13: 1 m lattice (was 2 m). Numbered past the lightmap version it left so
 ///   the two are never confused for each other on disk.
-pub const PROBE_FORMAT_VERSION: u32 = 14;
+/// - 14: terrain bounce albedo follows the paint (lightmaps v13).
+/// - 15: the sun-arc bake: the sun as an interval along the day, and the
+///   day / sun shares of the L1 part (sixteen values per probe).
+pub const PROBE_FORMAT_VERSION: u32 = 15;
 
 /// Normals the per-probe radiance function is sampled at before projection.
 const FIT_NORMALS: usize = 32;
@@ -93,15 +109,56 @@ const PROBE_MAGIC: &[u8; 4] = b"TPRB";
 // Probe data
 // ============================================================================
 
-/// `f16`s stored per probe: four RGB coefficients and the sun visibility.
-pub const PROBE_CHANNELS: usize = 13;
+/// `f16`s stored per probe: four RGB coefficients, the sun's interval and
+/// the two day shares — one RGBA texel in each of the four volume textures.
+pub const PROBE_CHANNELS: usize = 16;
 
 /// One probe. `c[0]` is the constant term, `c[1..4]` multiply `n.x`, `n.y`,
-/// `n.z`; `sun_vis` is how much of the sun the probe sees (0 or 1 today).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// `n.z`. The rest is the module doc's `E(n, t)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProbeSh {
     pub c: [Vec3; 4],
-    pub sun_vis: f32,
+    /// `(on, off)`: when along the day the probe sees the sun.
+    pub sun: Vec2,
+    /// Share of the constant term's luminance that is daylight (sky plus
+    /// the sun's bounce), and of that, the share that is the sun's bounce.
+    pub day_share: f32,
+    pub sun_share: f32,
+}
+
+impl Default for ProbeSh {
+    fn default() -> Self {
+        Self {
+            c: [Vec3::ZERO; 4],
+            sun: EMPTY_INTERVAL,
+            day_share: 0.0,
+            sun_share: 0.0,
+        }
+    }
+}
+
+/// The time-of-day quantities a probe is evaluated against (`ToonLook`).
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeTime {
+    pub t: f32,
+    pub sun_dir: Vec3,
+    pub sun_rgb: Vec3,
+    pub daylight: f32,
+    pub sky: f32,
+}
+
+impl ProbeTime {
+    /// Noon under a sun from `sun_dir` with radiance `sun_rgb`: full
+    /// daylight and sky, which is the time the old single bake described.
+    pub fn noon(sun_dir: Vec3, sun_rgb: Vec3) -> Self {
+        Self {
+            t: engine_api::NOON,
+            sun_dir,
+            sun_rgb,
+            daylight: 1.0,
+            sky: 1.0,
+        }
+    }
 }
 
 impl ProbeSh {
@@ -118,10 +175,29 @@ impl ProbeSh {
         out
     }
 
-    /// Full irradiance for a surface normal under a sun of `sun_rgb` shining
-    /// from `sun_dir`. What the shader computes from the volume texture.
+    /// Full irradiance for a surface normal at noon under a sun of
+    /// `sun_rgb` shining from `sun_dir` ([`ProbeTime::noon`]).
     pub fn eval(&self, n: Vec3, sun_dir: Vec3, sun_rgb: Vec3) -> Vec3 {
-        self.eval_l1(n) + sun_rgb * (self.sun_vis * n.dot(sun_dir).max(0.0))
+        self.eval_at(n, &ProbeTime::noon(sun_dir, sun_rgb))
+    }
+
+    /// Full irradiance for a surface normal at a time of day. What the
+    /// shader's `probe_radiance` computes from the volume texture.
+    pub fn eval_at(&self, n: Vec3, time: &ProbeTime) -> Vec3 {
+        let day = (1.0 - self.sun_share) * time.sky + self.sun_share * time.daylight;
+        let scale = 1.0 - self.day_share + self.day_share * day;
+        self.eval_l1(n) * scale
+            + time.sun_rgb * (self.sun_vis_at(time.t) * n.dot(time.sun_dir).max(0.0))
+    }
+
+    /// Whether the probe sees the sun at day fraction `t`.
+    pub fn sun_vis_at(&self, t: f32) -> f32 {
+        (self.sun.x <= t && t < self.sun.y) as u8 as f32
+    }
+
+    /// Whether the probe sees the sun at noon — the old single-bake meaning.
+    pub fn sun_vis(&self) -> f32 {
+        self.sun_vis_at(engine_api::NOON)
     }
 
     /// A directional lobe of peak radiance `l` from direction `d` (unit,
@@ -134,7 +210,7 @@ impl ProbeSh {
                 l * (0.75 * d.y),
                 l * (0.75 * d.z),
             ],
-            sun_vis: 0.0,
+            ..Default::default()
         }
     }
 
@@ -157,14 +233,18 @@ impl ProbeSh {
             }
         }
         let c = solve_4x4(a, rhs).unwrap_or_default();
-        Self { c, sun_vis: 0.0 }
+        Self {
+            c,
+            ..Default::default()
+        }
     }
 
+    /// Add another probe's coefficients (only: the sun and the shares are
+    /// set once, by the bake).
     fn add(&mut self, other: Self) {
         for k in 0..4 {
             self.c[k] += other.c[k];
         }
-        self.sun_vis += other.sun_vis;
     }
 
     pub fn to_f16(self) -> [u16; PROBE_CHANNELS] {
@@ -174,7 +254,12 @@ impl ProbeSh {
                 out[k * 3 + a] = f16::from_f32(self.c[k][a]).to_bits();
             }
         }
-        out[12] = f16::from_f32(self.sun_vis).to_bits();
+        for (i, v) in [self.sun.x, self.sun.y, self.day_share, self.sun_share]
+            .into_iter()
+            .enumerate()
+        {
+            out[12 + i] = f16::from_f32(v).to_bits();
+        }
         out
     }
 
@@ -185,9 +270,12 @@ impl ProbeSh {
                 c[k][a] = f16::from_bits(bits[k * 3 + a]).to_f32();
             }
         }
+        let f = |i: usize| f16::from_bits(bits[i]).to_f32();
         Self {
             c,
-            sun_vis: f16::from_bits(bits[12]).to_f32(),
+            sun: Vec2::new(f(12), f(13)),
+            day_share: f(14),
+            sun_share: f(15),
         }
     }
 }
@@ -398,6 +486,11 @@ fn fibonacci_sphere(n: usize) -> Vec<Vec3> {
         .collect()
 }
 
+/// What a probe's environment ray saw, by source: each scales differently
+/// with the time of day. The sun at noon only — a probe stores one daylight
+/// share, not the key times.
+type Gathered = super::lightmap::Reemission<1>;
+
 /// Everything per-bake and shared by every probe in a chunk.
 struct ProbeContext<'a> {
     cache: &'a BakeHeightCache,
@@ -416,18 +509,27 @@ impl ProbeContext<'_> {
     ///
     /// `dda` is the origin for the terrain march, lifted off the surface;
     /// `surface` is the point itself, for the BVH.
-    fn reemitted_at(&self, dda: Vec3, surface: Vec3, normal: Vec3, albedo: Vec3) -> Vec3 {
-        let vis = raycast::cast_shadow_ray(
-            dda,
+    ///
+    /// Split by source ([`Gathered`]) — `BakeLighting::reemitted` taken
+    /// apart — so the probe can record how much of its light is daylight.
+    fn reemitted_at(&self, dda: Vec3, surface: Vec3, normal: Vec3, albedo: Vec3) -> Gathered {
+        self.lighting.reemitted(
             surface,
-            self.lighting.sun_dir,
-            self.cache,
-            self.bvh,
-            self.config.ao_radius * 4.0,
-            self.config.shadow_steps,
-        );
-        self.lighting
-            .reemitted(surface, normal, albedo, vis, |dir, dist| {
+            normal,
+            albedo,
+            [self.lighting.sun_dir],
+            |dir| {
+                raycast::cast_shadow_ray(
+                    dda,
+                    surface,
+                    dir,
+                    self.cache,
+                    self.bvh,
+                    self.config.ao_radius * 4.0,
+                    self.config.shadow_steps,
+                )
+            },
+            |dir, dist| {
                 raycast::cast_shadow_ray_segment(
                     dda,
                     surface,
@@ -437,11 +539,12 @@ impl ProbeContext<'_> {
                     self.bvh,
                     self.config.light_shadow_steps(dist),
                 )
-            })
+            },
+        )
     }
 
     /// Radiance a terrain hit at `t` along `dir` from `p` sends back.
-    fn terrain_radiance(&self, p: Vec3, dir: Vec3, t: f32) -> Vec3 {
+    fn terrain_radiance(&self, p: Vec3, dir: Vec3, t: f32) -> Gathered {
         let q = p + dir * t;
         let h = self.cache.sample_height(q.x, q.z);
         let ground = Vec3::new(q.x, h, q.z);
@@ -465,7 +568,7 @@ impl ProbeContext<'_> {
     /// directional term at all. Objects lit from such a probe render the
     /// same whichever way they face — flat, with a seam wherever the
     /// constant drifts across a toon band.
-    fn scenery_radiance(&self, p: Vec3, dir: Vec3, t: f32, normal: Vec3) -> Vec3 {
+    fn scenery_radiance(&self, p: Vec3, dir: Vec3, t: f32, normal: Vec3) -> Gathered {
         let q = p + dir * t + normal * 0.02;
         // Lift the terrain march as a terrain hit does: a wall's base sits
         // at ground level, where the bilinear heightmap can read as above it
@@ -501,19 +604,20 @@ impl ProbeContext<'_> {
         let lighting = self.lighting;
         let reach = self.config.ao_radius;
 
-        // Direct sun: one shadow ray. Stored as visibility, evaluated
-        // exactly in the shader — see the module doc for why it is not a
-        // lobe in the L1 part.
+        // Direct sun: swept along the day's arc like a lightmap texel, one
+        // interval kept. Evaluated exactly in the shader — see the module doc
+        // for why it is not a lobe in the L1 part.
         let mut sh = ProbeSh {
-            sun_vis: raycast::cast_shadow_ray(
+            sun: super::sun_sweep::point_intervals(
                 p + Vec3::Y * 0.5,
                 p,
-                lighting.sun_dir,
+                None,
+                &lighting.arc,
                 self.cache,
                 self.bvh,
-                self.config.ao_radius * 4.0,
-                self.config.shadow_steps,
-            ),
+                self.config,
+                1,
+            )[0],
             ..Default::default()
         };
 
@@ -543,7 +647,7 @@ impl ProbeContext<'_> {
 
         // Environment: what each sphere ray sees. Terrain is marched first
         // (ordered along the ray), scenery searched inside that distance.
-        let env: Vec<(Vec3, Vec3)> = self
+        let env: Vec<(Vec3, Gathered)> = self
             .env_dirs
             .iter()
             .map(|&d| {
@@ -553,30 +657,54 @@ impl ProbeContext<'_> {
                     Some((t, n)) => self.scenery_radiance(p, d, t, n),
                     None => match terrain_t {
                         Some(t) => self.terrain_radiance(p, d, t),
-                        None => lighting.ambient_rgb,
+                        None => Gathered {
+                            sky: lighting.ambient_rgb,
+                            ..Default::default()
+                        },
                     },
                 };
                 (d, radiance)
             })
             .collect();
 
-        // Irradiance for each fit normal from those rays. Uniform sphere
-        // sampling: E(n) = (4π/M) Σ L_j max(n·d_j, 0); dividing by π puts it
-        // in lightmap units, so an open sky of radiance A gives exactly A to
-        // an upward normal.
+        // Irradiance for each fit normal from those rays, one fit per
+        // source. Uniform sphere sampling: E(n) = (4π/M) Σ L_j max(n·d_j, 0);
+        // dividing by π puts it in lightmap units, so an open sky of radiance
+        // A gives exactly A to an upward normal.
         let scale = 4.0 / env.len().max(1) as f32;
-        let samples: Vec<(Vec3, Vec3)> = self
-            .normals
-            .iter()
-            .map(|&n| {
-                let mut e = Vec3::ZERO;
-                for (d, l) in &env {
-                    e += *l * n.dot(*d).max(0.0);
-                }
-                (n, e * scale)
-            })
-            .collect();
-        sh.add(ProbeSh::fit(&samples));
+        let fit = |pick: fn(&Gathered) -> Vec3| {
+            let samples: Vec<(Vec3, Vec3)> = self
+                .normals
+                .iter()
+                .map(|&n| {
+                    let mut e = Vec3::ZERO;
+                    for (d, g) in &env {
+                        e += pick(g) * n.dot(*d).max(0.0);
+                    }
+                    (n, e * scale)
+                })
+                .collect();
+            ProbeSh::fit(&samples)
+        };
+        let (lights, sky, sun) = (fit(|g| g.lights), fit(|g| g.sky), fit(|g| g.sun[0]));
+        sh.add(lights);
+        sh.add(sky);
+        sh.add(sun);
+
+        // How much of the constant term the day makes up, for the runtime's
+        // time-of-day scale.
+        let lum = |c: Vec3| engine_api::toon_curve::luminance(c).max(0.0);
+        let (total, day, sun_part) = (lum(sh.c[0]), lum(sky.c[0] + sun.c[0]), lum(sun.c[0]));
+        sh.day_share = if total > 1e-6 {
+            (day / total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        sh.sun_share = if day > 1e-6 {
+            (sun_part / day).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         sh
     }
 }
@@ -847,6 +975,7 @@ mod tests {
             sun_rgb: Vec3::splat(3.0),
             ambient_rgb: Vec3::splat(0.3),
             lights: Vec::new(),
+            arc: engine_api::SunArc::from_noon(Vec3::Y),
         };
         let ctx = ProbeContext {
             cache: &cache,
@@ -860,8 +989,8 @@ mod tests {
         let p = Vec3::new(0.0, 5.0, 0.0);
         // The same hit, seen as an upward face (the sun reaches it) and as a
         // downward one (it does not). A constant cannot tell them apart.
-        let facing_sun = ctx.scenery_radiance(p, Vec3::X, 2.0, Vec3::Y);
-        let facing_away = ctx.scenery_radiance(p, Vec3::X, 2.0, Vec3::NEG_Y);
+        let facing_sun = ctx.scenery_radiance(p, Vec3::X, 2.0, Vec3::Y).total();
+        let facing_away = ctx.scenery_radiance(p, Vec3::X, 2.0, Vec3::NEG_Y).total();
         assert!(
             facing_sun.length() > facing_away.length() * 2.0,
             "a sunlit face must re-emit more than a shaded one: \
@@ -1019,7 +1148,7 @@ mod tests {
                 Vec3::new(0.0, 0.3, 0.0),
                 Vec3::ZERO,
             ],
-            sun_vis: 0.0,
+            ..Default::default()
         };
         // A deliberately lopsided normal set: least squares must still get
         // the exact answer, where the balanced-set projection would not.
@@ -1073,7 +1202,7 @@ mod tests {
         let mid = probes
             .get(x0 + 5, probe_cell_index(3.0), probes.z0 + 5)
             .unwrap();
-        assert_eq!(mid.sun_vis, 1.0, "open air sees the sun");
+        assert_eq!(mid.sun_vis(), 1.0, "open air sees the sun");
         let eval = |n: Vec3| mid.eval(n, sun_dir, lighting.sun_rgb);
         let expected_up = lighting.sun_rgb * sun_dir.y + lighting.ambient_rgb;
         let got_up = eval(Vec3::Y);
@@ -1191,7 +1320,7 @@ mod tests {
             "with bounce the far side may gain from the lit ground but never darken: {away}"
         );
         // Sun visibility is untouched by placed lights.
-        assert_eq!(with.sun_vis, without.sun_vis);
+        assert_eq!(with.sun_vis(), without.sun_vis());
     }
 
     #[test]
@@ -1310,6 +1439,7 @@ mod diag {
                     )]
                 })
                 .unwrap_or_default(),
+            arc: engine_api::SunArc::from_noon(Vec3::new(0.2, 0.35, 1.0).normalize()),
         };
         let ctx = ProbeContext {
             cache: &cache,
@@ -1338,9 +1468,9 @@ mod diag {
                     let terrain_t = ctx.terrain_hit(p, d, config.ao_radius, config.ao_steps);
                     let bound = terrain_t.unwrap_or(config.ao_radius);
                     let r = match ctx.bvh.nearest_hit_normal(p, d, bound) {
-                        Some((t, n)) => ctx.scenery_radiance(p, d, t, n),
+                        Some((t, n)) => ctx.scenery_radiance(p, d, t, n).total(),
                         None => match terrain_t {
-                            Some(t) => ctx.terrain_radiance(p, d, t),
+                            Some(t) => ctx.terrain_radiance(p, d, t).total(),
                             None => lighting.ambient_rgb,
                         },
                     };
@@ -1461,6 +1591,7 @@ mod diag {
                 4.0,
                 8.0,
             )],
+            arc: engine_api::SunArc::from_noon(Vec3::new(0.2, 0.35, 1.0).normalize()),
         };
         let ctx = ProbeContext {
             cache: &cache,
@@ -1577,7 +1708,7 @@ mod diag {
                     c if c < 0.40 => '=',
                     _ => '#',
                 });
-                s.push(if p.sun_vis > 0.5 { '1' } else { '0' });
+                s.push(if p.sun_vis() > 0.5 { '1' } else { '0' });
                 worst.push((clamped, grid.x0 + x, grid.z0 + z, p));
             }
             map_a.push(a);
@@ -1607,7 +1738,7 @@ mod diag {
                 c * 100.0,
                 lum(p.c[0]),
                 Vec3::new(lum(p.c[1]), lum(p.c[2]), lum(p.c[3])).length(),
-                p.sun_vis,
+                p.sun_vis(),
                 lum(p.eval_l1(Vec3::X)),
                 lum(p.eval_l1(Vec3::NEG_X)),
                 lum(p.eval_l1(Vec3::Y)),
@@ -1674,6 +1805,7 @@ mod diag {
             sun_rgb: Vec3::ZERO,
             ambient_rgb: Vec3::ZERO,
             lights: vec![lamp],
+            arc: engine_api::SunArc::from_noon(Vec3::Y),
         };
         let ctx = ProbeContext {
             cache: &cache,
@@ -1939,6 +2071,7 @@ mod diag {
             let b = b.as_ivec3();
             let (wx, wy, wz) = (bspline_w(f.x), bspline_w(f.y), bspline_w(f.z));
             let mut sh = ProbeSh::default();
+            let mut vis = 0.0;
             for (iz, &az) in wz.iter().enumerate() {
                 for (iy, &ay) in wy.iter().enumerate() {
                     for (ix, &ax) in wx.iter().enumerate() {
@@ -1951,11 +2084,11 @@ mod diag {
                         for j in 0..4 {
                             sh.c[j] += c.c[j] * w;
                         }
-                        sh.sun_vis += c.sun_vis * w;
+                        vis += c.sun_vis() * w;
                     }
                 }
             }
-            sh.eval_l1(n) + sun_rgb * (sh.sun_vis * n.dot(sun_dir).max(0.0))
+            sh.eval_l1(n) + sun_rgb * (vis * n.dot(sun_dir).max(0.0))
         };
 
         let radiance_trilinear = |p: Vec3, n: Vec3| -> Vec3 {
@@ -1964,6 +2097,7 @@ mod diag {
             let f = t - b;
             let b = b.as_ivec3();
             let mut sh = ProbeSh::default();
+            let mut vis = 0.0;
             for k in 0..8 {
                 let (dx, dy, dz) = (k & 1, (k >> 1) & 1, (k >> 2) & 1);
                 let w = (if dx == 1 { f.x } else { 1.0 - f.x })
@@ -1973,9 +2107,9 @@ mod diag {
                 for j in 0..4 {
                     sh.c[j] += c.c[j] * w;
                 }
-                sh.sun_vis += c.sun_vis * w;
+                vis += c.sun_vis() * w;
             }
-            sh.eval_l1(n) + sun_rgb * (sh.sun_vis * n.dot(sun_dir).max(0.0))
+            sh.eval_l1(n) + sun_rgb * (vis * n.dot(sun_dir).max(0.0))
         };
 
         let n = Vec3::Y;

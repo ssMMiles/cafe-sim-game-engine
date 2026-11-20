@@ -56,7 +56,7 @@ pub struct ChunkComputeResult {
     pub collider_offset: Vec3,
     /// The chunk's saved lightmap, decoded off the main thread. `None` when
     /// the chunk has never been baked (or on wasm, which has no file access).
-    pub lightmap: Option<Image>,
+    pub lightmap: Option<crate::game::world::baking::lightmap::LightmapImages>,
     /// The chunk's saved irradiance probes, likewise decoded in the task.
     pub probes: Option<crate::game::world::baking::probes::ChunkProbes>,
     /// The chunk's paint grid, decoded from the `.terrain` file in the task
@@ -262,8 +262,8 @@ pub fn spawn_chunk_from_result(
 
     let chunk_material = if let Some(base) = terrain_materials.get(&render_assets.material) {
         let mut mat = base.clone();
-        if let Some(image) = result.lightmap.take() {
-            mat.lightmap = images.add(image);
+        if let Some(maps) = result.lightmap.take() {
+            maps.add(images).apply_to_terrain(&mut mat);
         }
         mat.paint = paint_handle;
         terrain_materials.add(mat)
@@ -524,6 +524,8 @@ fn finalize_terrain_setup(
         layers: palette_array,
         lightmap: default_lightmap,
         shading: TerrainShading::default(),
+        sun_map: None,
+        indirect: None,
         paint: default_paint,
         palette: palette_gpu,
     });

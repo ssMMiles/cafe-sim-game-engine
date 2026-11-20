@@ -10,8 +10,11 @@ use rayon::prelude::*;
 use std::collections::HashSet;
 use std::time::Duration;
 
+use super::baked::{self, BakedLightmap, Indirect, OBJECT_SUN_SLOTS};
 use super::bvh::TriangleBvh;
-use super::lightmap::{BakeLighting, LightmapBuffer, LightmapLocation, store_lightmap};
+use super::lightmap::{
+    BakeLighting, Dilate, LightmapBuffer, LightmapImages, LightmapLocation, store_lightmap,
+};
 use super::object_lightmaps::{
     ToonMeshQuery, collect_toon_meshes, object_lightmap_location, unique_material,
 };
@@ -61,7 +64,7 @@ pub struct ObjectBakePass {
 /// A finished sub-mesh lightmap on its way back to the ECS.
 pub struct ObjectBakeResult {
     pub material: Handle<ToonMaterial>,
-    pub image: Image,
+    pub images: LightmapImages,
 }
 
 /// Mesh arrays copied out of `Assets<Mesh>` so rasterisation can happen off
@@ -288,11 +291,10 @@ pub async fn run_object_bake_jobs(
         let Raster { geometry, covered } = raster;
         stats.rasterize += t_raster.elapsed();
 
-        // Dilation fills the gutter and marks what it filled, so this has to
-        // be owned and mutable. It starts as everything that was *shaded*
-        // (covered plus margin): the margin holds real extrapolated lighting,
-        // which is a better bilinear tap than a dilated copy.
-        let mut written: Vec<bool> = geometry.iter().map(Option::is_some).collect();
+        // Everything that was *shaded* (covered plus margin): the margin
+        // holds real extrapolated lighting, which is a better bilinear tap
+        // than a dilated copy. Each map's dilation takes its own copy.
+        let written: Vec<bool> = geometry.iter().map(Option::is_some).collect();
         let covered_count = covered.iter().filter(|c| **c).count();
 
         super::pacing::breathe().await;
@@ -304,8 +306,13 @@ pub async fn run_object_bake_jobs(
             &geometry, &covered, res, grid, &cache, bvh, config, lighting,
         )
         .await;
-        let mut lightmap = shaded.lightmap;
-        stats.lattice_points += shaded.lattice_points;
+        let Shaded {
+            radiance,
+            intervals,
+            indirect,
+            lattice_points,
+        } = shaded;
+        stats.lattice_points += lattice_points;
         stats.shade += t_shade.elapsed();
 
         stats.sub_meshes += 1;
@@ -330,20 +337,39 @@ pub async fn run_object_bake_jobs(
         // (the gutter is still empty until dilation below), and capped so
         // a small cell can't be blurred flat — the same `cell_px` and radius
         // the rasteriser's margin was sized with above.
-        lightmap = lightmap.blur_cells(blur_radius, cell_px, &written);
+        //
+        // The sun map is not blurred: its values are transition times, exact
+        // per texel, with no noise to remove.
+        let blur = |buf: LightmapBuffer| buf.blur_cells(blur_radius, cell_px, &written);
+        let mut radiance = blur(radiance);
+        let mut raw = baked::raw_indirect_layers(res, &indirect).map(blur);
+        let mut sun = baked::sun_layers(res, &intervals, OBJECT_SUN_SLOTS);
 
         // Flood lit values one texel past each triangle's edge so bilinear
         // filtering there never samples an empty (black) texel. A small
         // constant on purpose — see `BakeConfig::dilate_passes` for why
-        // this must *not* scale with the gutter.
-        lightmap.dilate(&mut written, config.dilate_passes);
+        // this must *not* scale with the gutter. Every map floods from the
+        // same shaded texels; the sun map copies whole texels rather than
+        // taking a per-channel max, which on interval times would grow
+        // shadows into the gutter.
+        let dilate = |buf: &mut LightmapBuffer, mode: Dilate| {
+            buf.dilate_with(&mut written.clone(), config.dilate_passes, mode);
+        };
+        dilate(&mut radiance, Dilate::Max);
+        raw.iter_mut().for_each(|b| dilate(b, Dilate::Max));
+        sun.iter_mut().for_each(|b| dilate(b, Dilate::Copy));
+        let baked = BakedLightmap {
+            radiance,
+            sun,
+            indirect: baked::encode_indirect(&raw),
+        };
         stats.post += t_post.elapsed();
         super::pacing::breathe().await;
 
         // A failed write is logged but doesn't stop the live material from
         // picking up the result.
         let t_io = Instant::now();
-        if let Err(e) = store_lightmap(&job.dest, &lightmap) {
+        if let Err(e) = store_lightmap(&job.dest, &baked) {
             error!(
                 "Failed to save object lightmap for id={} sub-mesh {}: {e}",
                 job.object_id, job.sub_mesh,
@@ -353,7 +379,7 @@ pub async fn run_object_bake_jobs(
 
         results.push(ObjectBakeResult {
             material: job.material,
-            image: lightmap.into_image(),
+            images: baked.into_images(),
         });
         super::pacing::breathe().await;
     }
@@ -596,9 +622,13 @@ fn rasterize_geometry(mesh: &MeshSnapshot, world_mat: &Mat4, res: usize, margin:
     Raster { geometry, covered }
 }
 
-/// What [`shade_geometry`] hands back.
+/// What [`shade_geometry`] hands back, per atlas texel.
 struct Shaded {
-    lightmap: LightmapBuffer,
+    /// Placed lights' direct light (alpha unused).
+    radiance: LightmapBuffer,
+    /// [`OBJECT_SUN_SLOTS`] sun intervals per texel.
+    intervals: Vec<Vec2>,
+    indirect: Vec<Indirect>,
     /// How many coarse-lattice points AO and bounce were evaluated at.
     lattice_points: usize,
 }
@@ -644,52 +674,26 @@ async fn shade_geometry(
     config: &BakeConfig,
     lighting: &BakeLighting,
 ) -> Shaded {
-    let sun_dir = lighting.sun_dir;
-
-    // AO + bounce for the texel at `idx`, which must have geometry.
-    let low_freq = |idx: usize, g: &TexelGeom| -> (f32, Vec3) {
+    // AO + the split bounce for the texel at `idx`, which must have geometry.
+    let low_freq = |idx: usize, g: &TexelGeom| -> Indirect {
         let (dda, origin) = ray_origins(g);
-        let ao = raycast::compute_ao(
-            dda,
-            origin,
-            g.normal,
-            cache,
-            bvh,
-            config.ao_radius,
-            config.ao_rays,
-            config.ao_steps,
-            idx as u32,
-        );
-        let bounce = raycast::compute_indirect_bounce(
-            dda,
-            origin,
-            g.normal,
-            cache,
-            bvh,
-            lighting,
-            config.ao_radius * 4.0,
-            config.bounce_rays,
-            config.shadow_steps,
-            config.scenery_albedo,
-            config.bounce_count,
-            |dist| config.light_shadow_steps(dist),
-            idx as u32,
-        );
-        (ao, bounce)
+        raycast::indirect_at(
+            dda, origin, g.normal, cache, bvh, lighting, config, idx as u32,
+        )
     };
 
     // ── Pass 1: the lattice ────────────────────────────────────────────────
     let step = config.cpu_lowfreq_downsample.max(1) as usize;
     let grid = grid.clamp(1, res);
     let lattice = (step > 1 && res / grid >= 2 * step).then(|| CellLattice::new(res, grid, step));
-    let mut lattice_values: Vec<Option<(f32, Vec3)>> = Vec::new();
+    let mut lattice_values: Vec<Option<Indirect>> = Vec::new();
     let mut lattice_points = 0usize;
     if let Some(lat) = &lattice {
         let n = lat.points_total();
         lattice_values = vec![None; n];
         for band_start in (0..n).step_by(LATTICE_BAND) {
             let band_end = (band_start + LATTICE_BAND).min(n);
-            let band: Vec<Option<(f32, Vec3)>> = (band_start..band_end)
+            let band: Vec<Option<Indirect>> = (band_start..band_end)
                 .into_par_iter()
                 .map(|li| {
                     let idx = lat.texel_of_point(li);
@@ -706,39 +710,32 @@ async fn shade_geometry(
     }
 
     // ── Pass 2: every texel ───────────────────────────────────────────────
-    let mut texels: Vec<Vec4> = vec![Vec4::ZERO; res * res];
+    // Direct placed light and the sun sweep are per texel; the indirect is
+    // interpolated from the lattice where it has values around the texel.
+    struct TexelOut {
+        radiance: Vec4,
+        intervals: [Vec2; super::sun_sweep::MAX_SLOTS],
+        indirect: Indirect,
+        exact: bool,
+    }
+    let mut radiance = vec![Vec4::ZERO; res * res];
+    let mut intervals = vec![baked::EMPTY_INTERVAL; res * res * OBJECT_SUN_SLOTS];
+    let mut indirect = vec![Indirect::default(); res * res];
     let mut exact_points = 0usize;
     for band_start in (0..res * res).step_by(TEXEL_BAND) {
         let band_end = (band_start + TEXEL_BAND).min(res * res);
-        let band: Vec<(Vec4, bool)> = (band_start..band_end)
+        let band: Vec<Option<TexelOut>> = (band_start..band_end)
             .into_par_iter()
             .map(|idx| {
-                let Some(g) = &geometry[idx] else {
-                    return (Vec4::ZERO, false);
-                };
+                let g = geometry[idx].as_ref()?;
                 let (dda, origin) = ray_origins(g);
-
-                // Interpolated from the cell's lattice where it has values
-                // around this texel; evaluated exactly otherwise.
-                let (interpolated, exact) = match &lattice {
-                    Some(lat) => match lat.interpolate(&lattice_values, idx) {
-                        Some(v) => (v, false),
-                        None => (low_freq(idx, g), true),
-                    },
+                let (indirect, exact) = match lattice
+                    .as_ref()
+                    .and_then(|lat| lat.interpolate(&lattice_values, idx))
+                {
+                    Some(v) => (v, false),
                     None => (low_freq(idx, g), true),
                 };
-                let (ao, bounce) = interpolated;
-
-                let shadow = raycast::cast_shadow_ray(
-                    dda,
-                    origin,
-                    sun_dir,
-                    cache,
-                    bvh,
-                    config.ao_radius * 4.0,
-                    config.shadow_steps,
-                );
-                let ndotl = g.normal.dot(sun_dir).max(0.0);
                 let lights = lighting.local_lights(origin, g.normal, |dir, dist| {
                     raycast::cast_shadow_ray_segment(
                         dda,
@@ -750,20 +747,43 @@ async fn shade_geometry(
                         config.light_shadow_steps(dist),
                     )
                 });
-                let texel =
-                    lighting.texel(ndotl, shadow, ao, config.bounce_strength * bounce, lights);
-                (texel, exact)
+                let intervals = super::sun_sweep::point_intervals(
+                    dda,
+                    origin,
+                    Some(g.normal),
+                    &lighting.arc,
+                    cache,
+                    bvh,
+                    config,
+                    OBJECT_SUN_SLOTS,
+                );
+                Some(TexelOut {
+                    radiance: lights.extend(1.0),
+                    intervals,
+                    indirect,
+                    exact,
+                })
             })
             .collect();
-        for (i, (texel, exact)) in band.into_iter().enumerate() {
-            texels[band_start + i] = texel;
-            exact_points += exact as usize;
+        for (i, out) in band.into_iter().enumerate() {
+            let Some(out) = out else { continue };
+            let idx = band_start + i;
+            radiance[idx] = out.radiance;
+            intervals[idx * OBJECT_SUN_SLOTS..(idx + 1) * OBJECT_SUN_SLOTS]
+                .copy_from_slice(&out.intervals[..OBJECT_SUN_SLOTS]);
+            indirect[idx] = out.indirect;
+            exact_points += out.exact as usize;
         }
         super::pacing::breathe().await;
     }
 
     Shaded {
-        lightmap: LightmapBuffer { res, texels },
+        radiance: LightmapBuffer {
+            res,
+            texels: radiance,
+        },
+        intervals,
+        indirect,
         lattice_points: lattice_points + exact_points,
     }
 }
@@ -862,7 +882,7 @@ impl CellLattice {
     /// Bilinear read of the lattice around texel `idx`, from whichever of
     /// its four corners have values (weights renormalised). `None` when none
     /// do.
-    fn interpolate(&self, values: &[Option<(f32, Vec3)>], idx: usize) -> Option<(f32, Vec3)> {
+    fn interpolate(&self, values: &[Option<Indirect>], idx: usize) -> Option<Indirect> {
         let (tx, ty) = (idx % self.res, idx / self.res);
         let (cx, cy) = (self.cell_of(tx), self.cell_of(ty));
         let axis = |c: usize, t: usize| -> (usize, usize, f32) {
@@ -882,8 +902,7 @@ impl CellLattice {
         let w = self.width();
         let at = |i: usize, j: usize| values[(cy * self.per_side + j) * w + cx * self.per_side + i];
 
-        let mut sum_ao = 0.0f32;
-        let mut sum_bounce = Vec3::ZERO;
+        let mut sum = Indirect::default();
         let mut sum_w = 0.0f32;
         for (i, j, weight) in [
             (i0, j0, (1.0 - fx) * (1.0 - fy)),
@@ -891,13 +910,12 @@ impl CellLattice {
             (i0, j1, (1.0 - fx) * fy),
             (i1, j1, fx * fy),
         ] {
-            if let Some((ao, bounce)) = at(i, j) {
-                sum_ao += ao * weight;
-                sum_bounce += bounce * weight;
+            if let Some(v) = at(i, j) {
+                sum = sum + v * weight;
                 sum_w += weight;
             }
         }
-        (sum_w > 1e-6).then(|| (sum_ao / sum_w, sum_bounce / sum_w))
+        (sum_w > 1e-6).then(|| sum * (1.0 / sum_w))
     }
 }
 
@@ -1140,8 +1158,12 @@ mod tests {
         }
 
         // A linear field is reproduced exactly inside every cell.
-        let field = |tx: usize, ty: usize| (tx as f32 + 2.0 * ty as f32, Vec3::splat(ty as f32));
-        let values: Vec<Option<(f32, Vec3)>> = (0..lat.points_total())
+        let field = |tx: usize, ty: usize| Indirect {
+            ao: tx as f32 + 2.0 * ty as f32,
+            sky: Vec3::splat(ty as f32),
+            ..default()
+        };
+        let values: Vec<Option<Indirect>> = (0..lat.points_total())
             .map(|li| {
                 let idx = lat.texel_of_point(li);
                 Some(field(idx % res, idx / res))
@@ -1149,28 +1171,33 @@ mod tests {
             .collect();
         for ty in 0..res {
             for tx in 0..res {
-                let (ao, bounce) = lat.interpolate(&values, ty * res + tx).unwrap();
-                let (want_ao, want_b) = field(tx, ty);
+                let got = lat.interpolate(&values, ty * res + tx).unwrap();
+                let want = field(tx, ty);
                 assert!(
-                    (ao - want_ao).abs() < 1e-3,
-                    "({tx},{ty}): {ao} vs {want_ao}"
+                    (got.ao - want.ao).abs() < 1e-3,
+                    "({tx},{ty}): {} vs {}",
+                    got.ao,
+                    want.ao
                 );
-                assert!((bounce - want_b).length() < 1e-3);
+                assert!((got.sky - want.sky).length() < 1e-3);
             }
         }
 
         // A field constant per cell comes back unmixed at every texel —
         // nothing is interpolated across a cell edge.
         let cell_value = |tx: usize, ty: usize| (lat.cell_of(ty) * grid + lat.cell_of(tx)) as f32;
-        let per_cell: Vec<Option<(f32, Vec3)>> = (0..lat.points_total())
+        let per_cell: Vec<Option<Indirect>> = (0..lat.points_total())
             .map(|li| {
                 let idx = lat.texel_of_point(li);
-                Some((cell_value(idx % res, idx / res), Vec3::ZERO))
+                Some(Indirect {
+                    ao: cell_value(idx % res, idx / res),
+                    ..default()
+                })
             })
             .collect();
         for ty in 0..res {
             for tx in 0..res {
-                let (v, _) = lat.interpolate(&per_cell, ty * res + tx).unwrap();
+                let v = lat.interpolate(&per_cell, ty * res + tx).unwrap().ao;
                 assert_eq!(v, cell_value(tx, ty), "({tx},{ty}) mixed cells");
             }
         }
@@ -1180,7 +1207,7 @@ mod tests {
         let mut holes = values.clone();
         let w = lat.width();
         holes[w + 1] = None; // cell (0,0), point (1,1)
-        let (ao, _) = lat.interpolate(&holes, 2 * res + 2).unwrap();
+        let ao = lat.interpolate(&holes, 2 * res + 2).unwrap().ao;
         assert!(ao.is_finite());
         for j in 0..lat.per_side {
             for i in 0..lat.per_side {
@@ -1245,11 +1272,16 @@ mod tests {
             if g.is_none() {
                 continue;
             }
-            let (a, b) = (exact.lightmap.texels[idx], coarse.lightmap.texels[idx]);
-            assert!(b.is_finite() && b.x > 0.0, "texel {idx} unlit: {b}");
+            let (a, b) = (exact.indirect[idx], coarse.indirect[idx]);
+            assert!(b.ao.is_finite() && b.ao > 0.0, "texel {idx} unlit: {b:?}");
             assert!(
-                (a - b).length() < 0.02,
-                "texel {idx}: exact {a} vs lattice {b}"
+                (a.ao - b.ao).abs() < 0.02 && (a.sky - b.sky).length() < 0.02,
+                "texel {idx}: exact {a:?} vs lattice {b:?}"
+            );
+            // Open sky from noon to sunset and sunrise: one whole interval.
+            assert_eq!(
+                coarse.intervals[idx * OBJECT_SUN_SLOTS],
+                Vec2::new(0.0, 1.0)
             );
             compared += 1;
         }

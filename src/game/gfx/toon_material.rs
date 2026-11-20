@@ -30,23 +30,44 @@ use crate::game::world::terrain::storage::{EnvironmentData, TerrainWorld};
 pub struct ToonLook {
     /// Unit direction *toward* the sun.
     pub sun_dir: Vec3,
-    /// Sun colour × intensity, in lightmap units.
+    /// Sun colour × intensity, in lightmap units (already faded by
+    /// `daylight`).
     pub sun_rgb: Vec3,
     pub curve: ToonCurve,
+    /// The time of day (`engine_api::TimeOfDay`), for the sun map.
+    pub time: f32,
+    /// `SunArc::daylight` and `SunArc::sky_light` at `time`: what the sun's
+    /// bounce and the sky term are scaled by.
+    pub daylight: f32,
+    pub sky: f32,
+    /// Authored ambient radiance (before `sky`), for the baked AO term.
+    pub ambient: Vec3,
+    /// `engine_api::bounce_key_weights(time)`.
+    pub bounce_keys: [f32; 3],
 }
 
 impl Default for ToonLook {
     fn default() -> Self {
-        Self::from_environment(&EnvironmentData::default())
+        Self::from_environment(&EnvironmentData::default(), engine_api::NOON)
     }
 }
 
 impl ToonLook {
-    pub fn from_environment(env: &EnvironmentData) -> Self {
+    /// The look at day fraction `t` (`engine_api::TimeOfDay`): the sun where
+    /// the world's arc puts it, faded near the horizon. At `NOON` this is the
+    /// authored sun, which is what the lightmaps were baked under.
+    pub fn from_environment(env: &EnvironmentData, t: f32) -> Self {
+        let (sun_dir, sun_rgb) = env.sun_at(t);
+        let arc = env.sun_arc();
         Self {
-            sun_dir: -env.sun_transform().forward().as_vec3(),
-            sun_rgb: env.sun_radiance(),
+            sun_dir,
+            sun_rgb,
             curve: env.toon_curve(),
+            time: t,
+            daylight: arc.daylight(t),
+            sky: arc.sky_light(t),
+            ambient: env.ambient_radiance(),
+            bounce_keys: engine_api::bounce_key_weights(t),
         }
     }
 }
@@ -58,15 +79,19 @@ impl ExtractResource<RenderApp> for ToonLook {
     }
 }
 
-/// Follow the level's environment into [`ToonLook`].
-pub fn update_toon_look(terrain_world: Option<Res<TerrainWorld>>, mut look: ResMut<ToonLook>) {
+/// Follow the level's environment and the time of day into [`ToonLook`].
+pub fn update_toon_look(
+    terrain_world: Option<Res<TerrainWorld>>,
+    time: Res<engine_api::TimeOfDay>,
+    mut look: ResMut<ToonLook>,
+) {
     let Some(world) = terrain_world else {
         return;
     };
-    if !world.is_changed() {
+    if !world.is_changed() && !time.is_changed() {
         return;
     }
-    let next = ToonLook::from_environment(&world.metadata.environment);
+    let next = ToonLook::from_environment(&world.metadata.environment, time.t);
     if *look != next {
         *look = next;
     }
@@ -160,7 +185,7 @@ mod tests {
             toon_curve: [0.0, -1.0, 0.0, 0.0],
             ..default()
         };
-        let look = ToonLook::from_environment(&env);
+        let look = ToonLook::from_environment(&env, engine_api::NOON);
         assert!(look.curve.bands >= 1.0);
         assert!(look.curve.floor >= 0.0);
         assert!(look.curve.white > 0.0);

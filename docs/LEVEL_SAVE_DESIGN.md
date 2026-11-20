@@ -429,7 +429,8 @@ Deviations from §5, all deliberate:
   still works through the same path.
 - Baked lightmaps are HDR OpenEXR (f16 RGBA, ZIP16) carrying *all* lighting —
   ambient × AO, bounce and point/spot lights in RGB, the direct sun's term in
-  alpha (v14; the shader applies the scene's sun colour).
+  alpha as bare visibility (v15). Since v16 one multi-layer EXR per surface
+  holds the sun-arc bake's three maps (`baking/baked.rs`).
   `LIGHTMAP_FORMAT_VERSION` is part of the file name
   (`chunk_X_Y_lightmap.v6.exr`, `obj_{id}_{k}_lightmap.v6.exr` where `k` is
   the sub-mesh index in a pre-order walk of the object's toon meshes); files

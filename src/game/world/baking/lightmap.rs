@@ -1,18 +1,19 @@
 //! Shared HDR lightmap plumbing used by every bake path and every loader.
 //!
-//! A lightmap texel is *outgoing radiance in lightmap units* — linear RGB
-//! where `1.0` means "this surface shows its full base colour" — split in two
-//! (v14): **RGB holds everything except the direct sun** (indirect bounce,
-//! ambient×AO, every placed point/spot light) and **A holds the sun term**,
-//! `ndotl × visibility` in `[0, 1]`. The toon shaders resolve it as
-//! `rgb + scene.sun_rgb * a` ([`resolve_texel`] is the CPU mirror),
-//! band it and multiply by base colour. Keeping the sun's *colour* out of the
-//! texture is what lets the sun change at runtime without a rebake — the
-//! first step towards a baked day/night cycle; the bounce still carries the
-//! sun it was baked under. Texels are HDR (f16) so overlapping lights can
-//! exceed 1.0 without clipping on disk; the shader clamps when it bands.
+//! Lightmap values are *outgoing radiance in lightmap units* — linear RGB
+//! where `1.0` means "this surface shows its full base colour". Since v16 a
+//! bake is three maps per surface, which the toon shaders combine with the
+//! time of day at runtime ([`super::baked`] has the layout and the equation,
+//! `docs/SUN_ARC_PLAN.md` the design): the placed lights' direct light, the
+//! **sun map** (when each texel is lit along the day's arc) and the indirect
+//! terms split by what lit them. This module holds what every map shares: the
+//! lighting model ([`BakeLighting`]), the `f32` texel buffer the bakers work
+//! in ([`LightmapBuffer`]), paths, storage and loading. Texels are HDR (f16)
+//! so overlapping lights can exceed 1.0 without clipping on disk; the shader
+//! clamps when it bands.
 //!
-//! On disk: OpenEXR, f16 RGBA, ZIP16. [`LIGHTMAP_FORMAT_VERSION`] is part of
+//! On disk: one OpenEXR per surface, one named f16 RGBA layer per map layer,
+//! ZIP16. [`LIGHTMAP_FORMAT_VERSION`] is part of
 //! the file name, so a bake from an older lighting model is never loaded by
 //! mistake — the surface just looks unbaked and [`warn_stale_lightmaps`]
 //! says why.
@@ -28,6 +29,7 @@ use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
 use super::BakeConfig;
+pub use super::baked::{BakedLightmap, LightmapHandles, LightmapImages};
 use crate::game::world::objects::{CHUNK_WORLD_SIZE, PlacedKind};
 use crate::game::world::terrain::storage::EnvironmentData;
 
@@ -82,7 +84,14 @@ use crate::game::world::terrain::storage::EnvironmentData;
 ///   `ndotl × visibility`; RGB keeps indirect + ambient×AO + placed lights.
 ///   The shader multiplies by the scene's `sun_rgb`, so the sun's colour and
 ///   intensity are runtime settings for lightmapped geometry.
-pub const LIGHTMAP_FORMAT_VERSION: u32 = 14;
+/// - v15: alpha is the bare sun **visibility**; `ndotl` moved to the shader,
+///   evaluated against the time of day's sun, so form shading turns with the
+///   sun (sun arc phase 0).
+/// - v16: the sun-arc bake (phases 1–4). Three maps in one multi-layer EXR —
+///   placed lights' direct light; the sun map of lit intervals along the
+///   day; indirect split into lights / sky / sun-at-three-key-times bounce
+///   plus AO — see [`super::baked`].
+pub const LIGHTMAP_FORMAT_VERSION: u32 = 16;
 
 pub(crate) fn lightmap_file_name(stem: &str) -> String {
     format!("{stem}_lightmap.v{LIGHTMAP_FORMAT_VERSION}.exr")
@@ -299,6 +308,50 @@ impl BakedLight {
     }
 }
 
+/// Re-emitted (or gathered) radiance split by source: placed lights
+/// (constant), the sky (scales with `sky_light(t)`) and the sun at each of
+/// `K` directions (scales with `daylight(t)`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reemission<const K: usize> {
+    pub lights: Vec3,
+    pub sky: Vec3,
+    pub sun: [Vec3; K],
+}
+
+impl<const K: usize> Default for Reemission<K> {
+    fn default() -> Self {
+        Self {
+            lights: Vec3::ZERO,
+            sky: Vec3::ZERO,
+            sun: [Vec3::ZERO; K],
+        }
+    }
+}
+
+impl<const K: usize> Reemission<K> {
+    #[cfg(test)]
+    pub fn total(&self) -> Vec3 {
+        self.lights + self.sky + self.sun.iter().copied().sum::<Vec3>()
+    }
+
+    /// Every source scaled by `k` (a path's throughput).
+    pub fn scaled(self, k: Vec3) -> Self {
+        Self {
+            lights: self.lights * k,
+            sky: self.sky * k,
+            sun: self.sun.map(|s| s * k),
+        }
+    }
+
+    pub fn add(&mut self, o: Self) {
+        self.lights += o.lights;
+        self.sky += o.sky;
+        for (a, b) in self.sun.iter_mut().zip(o.sun) {
+            *a += b;
+        }
+    }
+}
+
 /// Everything the bakers need to know about the lights, resolved once per
 /// bake so the CPU terrain, CPU object, and GPU terrain paths all shade with
 /// identical numbers.
@@ -313,6 +366,10 @@ pub struct BakeLighting {
     /// Every placed point/spot light in the world — including ones outside
     /// the bake region, since a light just outside it still shines in.
     pub lights: Vec<BakedLight>,
+    /// The sun's path through the day (`docs/SUN_ARC_PLAN.md`). `sun_dir` is
+    /// its noon; the sun map is swept along it and the sun's bounce is
+    /// evaluated at its `BOUNCE_KEY_TIMES`.
+    pub arc: engine_api::SunArc,
 }
 
 impl BakeLighting {
@@ -322,25 +379,8 @@ impl BakeLighting {
             sun_rgb: env.sun_radiance(),
             ambient_rgb: env.ambient_radiance(),
             lights,
+            arc: engine_api::SunArc::from_noon(sun_dir),
         }
-    }
-
-    /// One lightmap texel: `rgb` = indirect + ambient×AO + placed lights,
-    /// `a` = the direct sun term `ndotl × shadow`, with the sun's colour left
-    /// for the shader ([`resolve_texel`]).
-    ///
-    /// `shadow` is sun visibility (0 or 1), `ao` the unoccluded hemisphere
-    /// fraction, `bounce` indirect radiance already scaled by
-    /// `BakeConfig::bounce_strength`, and `lights` the summed placed lights
-    /// ([`Self::local_lights`]). AO shapes only the ambient term: direct
-    /// sunlight is already attenuated by real shadow rays, and darkening it
-    /// again with AO double-counts occlusion.
-    ///
-    /// `bounce` is a colour, not a scalar times `sun_rgb`: indirect light
-    /// carries placed lights too, and a lamp's colour is its own.
-    #[inline]
-    pub fn texel(&self, ndotl: f32, shadow: f32, ao: f32, bounce: Vec3, lights: Vec3) -> Vec4 {
-        (bounce + self.ambient_rgb * ao + lights).extend(ndotl * shadow)
     }
 
     /// Summed contribution of every placed light at a point.
@@ -366,15 +406,20 @@ impl BakeLighting {
     }
 
     /// Radiance a surface sends back when somebody else's ray lands on it:
-    /// what it receives, times its albedo.
+    /// what it receives, times its albedo — split by source, because each
+    /// scales differently with the time of day (`docs/SUN_ARC_PLAN.md` §7).
     ///
     /// **The one definition of re-emission**, shared by the lightmap bounce
-    /// (`raycast::compute_indirect_bounce`), the probe environment gather
-    /// (`probes::ProbeContext`) and — by hand — the WGSL `compute_bounce`.
-    /// They used to differ: the probe path added the sky here and the
-    /// lightmap path did not, so a wall lit a passing character but not the
-    /// ground it stood on, and a dynamic object was noticeably brighter in
-    /// shade than the static scenery around it.
+    /// (`raycast::compute_indirect_split`), the probe environment gather
+    /// (`probes::ProbeContext`) and — by hand — the WGSL
+    /// `compute_bounce_split`. They used to differ: the probe path added the
+    /// sky here and the lightmap path did not, so a wall lit a passing
+    /// character but not the ground it stood on, and a dynamic object was
+    /// noticeably brighter in shade than the static scenery around it.
+    ///
+    /// The sun's share is evaluated for each of `sun_dirs` (the bounce wants
+    /// three times of day, a probe one); `sun_visibility(dir)` casts its
+    /// shadow ray and is only called for directions the surface faces.
     ///
     /// The sky term is unoccluded, which is a deliberate approximation: the
     /// honest answer needs this surface's own AO, and that is a second
@@ -383,46 +428,49 @@ impl BakeLighting {
     /// the same direction and for the same reason the receiving texel's own
     /// `ambient × ao` already does.
     #[inline]
-    pub fn reemitted(
+    pub fn reemitted<const K: usize>(
         &self,
         world_pos: Vec3,
         normal: Vec3,
         albedo: Vec3,
-        sun_visibility: f32,
+        sun_dirs: [Vec3; K],
+        mut sun_visibility: impl FnMut(Vec3) -> f32,
         light_visibility: impl FnMut(Vec3, f32) -> f32,
-    ) -> Vec3 {
-        let ndotl = normal.dot(self.sun_dir).max(0.0);
-        (self.sun_rgb * (ndotl * sun_visibility)
-            + self.local_lights(world_pos, normal, light_visibility)
-            + self.ambient_rgb)
-            * albedo
+    ) -> Reemission<K> {
+        Reemission {
+            lights: self.local_lights(world_pos, normal, light_visibility) * albedo,
+            sky: self.ambient_rgb * albedo,
+            sun: sun_dirs.map(|dir| {
+                let ndotl = normal.dot(dir).max(0.0);
+                if ndotl <= 0.0 {
+                    return Vec3::ZERO;
+                }
+                self.sun_rgb * (ndotl * sun_visibility(dir)) * albedo
+            }),
+        }
     }
-}
-
-/// What a shader makes of a stored texel under a given sun: `rgb + sun_rgb * a`
-/// — the CPU mirror of `toon_lighting.wesl` / `terrain_toon.wesl`. Nothing at
-/// runtime resolves on the CPU (the GPU does it per fragment); the tests and
-/// the lightmap diagnostics do.
-#[cfg_attr(not(test), allow(dead_code))]
-#[inline]
-pub fn resolve_texel(texel: Vec4, sun_rgb: Vec3) -> Vec3 {
-    texel.truncate() + sun_rgb * texel.w
 }
 
 // ============================================================================
 // Texel buffer
 // ============================================================================
 
-/// A square HDR lightmap held as `f32` RGBA while it is being baked, blurred,
-/// or dilated — RGB radiance without the sun, A the sun term (see the module
-/// doc). Converted to f16 only at the edges (GPU upload, EXR). Blur and
-/// dilation treat the four channels alike, which is exactly right: a box blur
-/// is linear, so blurring the sun term and scaling by `sun_rgb` afterwards
-/// gives the same penumbra the old pre-multiplied RGB had.
+/// One square HDR map layer held as `f32` RGBA while it is being baked,
+/// blurred, or dilated — whatever four values the layer stores
+/// ([`super::baked`]). Converted to f16 only at the edges (GPU upload, EXR).
 pub struct LightmapBuffer {
     pub res: usize,
     /// Row-major, `res × res`.
     pub texels: Vec<Vec4>,
+}
+
+/// How [`LightmapBuffer::dilate_with`] combines written neighbours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dilate {
+    /// Per-channel maximum: radiance, where a brighter tap is the safe one.
+    Max,
+    /// The first written neighbour, whole: values that must stay together.
+    Copy,
 }
 
 /// The texel grid a terrain chunk is baked on: its `res × res` lightmap plus
@@ -523,20 +571,41 @@ impl LightmapBuffer {
 
     /// Rebuild from `Rgba16Float` texel bytes (little-endian, 8 bytes per
     /// texel) — the layout the GPU bake writes and `to_rgba16_bytes` produces.
+    #[cfg(test)]
     pub fn from_rgba16_bytes(res: usize, bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != res * res * 8 {
+        Self::from_rgba16_bytes_len(res * res, bytes).map(|texels| Self { res, texels })
+    }
+
+    /// [`Self::from_rgba16_bytes`] for `stride` interleaved layers: texel `i`
+    /// of layer `k` is the `(i·stride + k)`-th 8-byte entry — how a GPU pass
+    /// that writes several layers per texel lays its output out.
+    pub fn from_rgba16_bytes_strided(res: usize, stride: usize, bytes: &[u8]) -> Option<Vec<Self>> {
+        let all = Self::from_rgba16_bytes_len(res * res * stride, bytes)?;
+        Some(
+            (0..stride)
+                .map(|k| Self {
+                    res,
+                    texels: all.iter().skip(k).step_by(stride).copied().collect(),
+                })
+                .collect(),
+        )
+    }
+
+    fn from_rgba16_bytes_len(texels: usize, bytes: &[u8]) -> Option<Vec<Vec4>> {
+        if bytes.len() != texels * 8 {
             return None;
         }
-        let texels = bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|px| {
-                let ch = |i: usize| f16::from_le_bytes([px[i], px[i + 1]]).to_f32();
-                Vec4::new(ch(0), ch(2), ch(4), ch(6))
-            })
-            .collect();
-        Some(Self { res, texels })
+        Some(
+            bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|px| {
+                    let ch = |i: usize| f16::from_le_bytes([px[i], px[i + 1]]).to_f32();
+                    Vec4::new(ch(0), ch(2), ch(4), ch(6))
+                })
+                .collect(),
+        )
     }
 
     /// `Rgba16Float` texel bytes, all four channels.
@@ -676,7 +745,16 @@ impl LightmapBuffer {
     /// Each pass takes the per-channel max of already-written neighbours and
     /// marks what it fills as written, so successive passes keep spreading.
     /// `passes` should cover the UV gutter — see `uv_unwrap::GUTTER_FRAC`.
+    #[cfg(test)]
     pub fn dilate(&mut self, written: &mut [bool], passes: u32) {
+        self.dilate_with(written, passes, Dilate::Max);
+    }
+
+    /// [`Self::dilate`] with a choice of how neighbours combine. The sun map
+    /// needs [`Dilate::Copy`]: its channels are interval *times*, and a
+    /// per-channel max would pick the latest sunrise and the latest sunset of
+    /// different neighbours — a shadow that grows into the gutter.
+    pub fn dilate_with(&mut self, written: &mut [bool], passes: u32, mode: Dilate) {
         debug_assert_eq!(written.len(), self.texels.len());
         let n = self.res as i32;
 
@@ -695,6 +773,7 @@ impl LightmapBuffer {
                     let (x, y) = ((idx as i32) % n, (idx as i32) / n);
                     let mut best = Vec4::ZERO;
                     let mut any = false;
+                    let copy = matches!(mode, Dilate::Copy);
                     for dy in -1..=1 {
                         for dx in -1..=1 {
                             let (nx, ny) = (x + dx, y + dy);
@@ -703,7 +782,11 @@ impl LightmapBuffer {
                             }
                             let ni = (ny * n + nx) as usize;
                             if written[ni] {
-                                best = best.max(self.texels[ni]);
+                                if !copy {
+                                    best = best.max(self.texels[ni]);
+                                } else if !any {
+                                    best = self.texels[ni];
+                                }
                                 any = true;
                             }
                         }
@@ -726,71 +809,6 @@ impl LightmapBuffer {
             }
         }
     }
-
-    /// Encode as OpenEXR (f16 RGBA, ZIP16) into memory.
-    ///
-    /// Encoding is separate from storing because the two platforms store very
-    /// differently — native writes bytes to a file, wasm hands them to OPFS
-    /// through an async, `!Send` web API — while wanting byte-for-byte the
-    /// same payload.
-    pub fn to_exr_bytes(&self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        use exr::prelude::{Encoding, Image as ExrImage, SpecificChannels, WritableImage};
-
-        let res = self.res;
-        let channels = SpecificChannels::rgba(|pos: exr::math::Vec2<usize>| {
-            let [r, g, b, a] = self.texels[pos.1 * res + pos.0]
-                .to_array()
-                .map(f16::from_f32);
-            (r, g, b, a)
-        });
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        ExrImage::from_encoded_channels((res, res), Encoding::SMALL_LOSSLESS, channels)
-            .write()
-            .to_buffered(&mut cursor)?;
-        Ok(cursor.into_inner())
-    }
-
-    /// Decode a square EXR produced by [`Self::to_exr_bytes`].
-    pub fn from_exr_bytes(bytes: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
-        // The builder methods live on these traits; `read_first_rgba_layer_from_file`
-        // (the file-only convenience we used to call) has them in scope already.
-        use exr::image::read::{image::ReadLayers, layers::ReadChannels};
-
-        let image = exr::prelude::read()
-            .no_deep_data()
-            .largest_resolution_level()
-            .rgba_channels(
-                |size: exr::math::Vec2<usize>, _channels| LightmapBuffer {
-                    res: size.0,
-                    texels: vec![Vec4::ZERO; size.0 * size.1],
-                },
-                |buf: &mut LightmapBuffer,
-                 pos: exr::math::Vec2<usize>,
-                 (r, g, b, a): (f32, f32, f32, f32)| {
-                    buf.texels[pos.1 * buf.res + pos.0] = Vec4::new(r, g, b, a);
-                },
-            )
-            .first_valid_layer()
-            .all_attributes()
-            .from_buffered(std::io::Cursor::new(bytes))?;
-
-        let buf = image.layer_data.channel_data.pixels;
-        if buf.texels.len() != buf.res * buf.res {
-            return Err(format!(
-                "lightmap is not square ({} texels for res {})",
-                buf.texels.len(),
-                buf.res
-            )
-            .into());
-        }
-        Ok(buf)
-    }
-
-    /// Read a square EXR written by [`store_lightmap`].
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn load_exr(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::from_exr_bytes(&std::fs::read(path)?)
-    }
 }
 
 // ============================================================================
@@ -811,9 +829,9 @@ impl LightmapBuffer {
 /// task pool runs its futures there too, so a bake task qualifies.
 pub fn store_lightmap(
     location: &LightmapLocation,
-    buffer: &LightmapBuffer,
+    baked: &BakedLightmap,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = buffer.to_exr_bytes()?;
+    let bytes = baked.to_exr_bytes()?;
 
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -840,7 +858,7 @@ pub fn store_lightmap(
 // Loading helpers
 // ============================================================================
 
-/// Decode a saved lightmap into a GPU-ready `Image`.
+/// Decode a saved lightmap into GPU-ready images.
 ///
 /// `None` if there is nothing to load; decode failures are logged and also
 /// yield `None`, so the surface falls back to the default (unbaked) lightmap
@@ -849,19 +867,19 @@ pub fn store_lightmap(
 /// Safe to call off the main thread — the terrain streamer decodes chunk
 /// lightmaps inside its compute task on both platforms. See
 /// [`LightmapSource`] for why the input is a path natively and bytes on wasm.
-pub fn try_load_lightmap(src: &LightmapSource) -> Option<Image> {
+pub fn try_load_lightmap(src: &LightmapSource) -> Option<LightmapImages> {
     #[cfg(not(target_arch = "wasm32"))]
     let decoded = {
         if !src.exists() {
             return None;
         }
-        LightmapBuffer::load_exr(src)
+        load_baked(src)
     };
     #[cfg(target_arch = "wasm32")]
-    let decoded = LightmapBuffer::from_exr_bytes(src);
+    let decoded = BakedLightmap::from_exr_bytes(src);
 
     match decoded {
-        Ok(buf) => Some(buf.into_image()),
+        Ok(baked) => Some(baked.into_images()),
         Err(e) => {
             warn!("Ignoring unreadable lightmap: {e}");
             None
@@ -873,8 +891,14 @@ pub fn try_load_lightmap(src: &LightmapSource) -> Option<Image> {
 pub fn try_load_lightmap_image(
     src: &LightmapSource,
     images: &mut Assets<Image>,
-) -> Option<Handle<Image>> {
-    try_load_lightmap(src).map(|image| images.add(image))
+) -> Option<LightmapHandles> {
+    try_load_lightmap(src).map(|maps| maps.add(images))
+}
+
+/// Read a lightmap file written by [`store_lightmap`]. Native only.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_baked(path: &Path) -> Result<BakedLightmap, Box<dyn std::error::Error>> {
+    BakedLightmap::from_exr_bytes(&std::fs::read(path)?)
 }
 
 /// True for a file name that is a lightmap from some *older* bake format.
@@ -960,37 +984,6 @@ mod tests {
         buf
     }
 
-    /// The split texel resolves to exactly the one shading equation
-    /// (`docs/LIGHTING.md` §1), and the sun is the only thing in alpha.
-    #[test]
-    fn a_texel_resolves_to_the_shading_equation() {
-        let lighting = BakeLighting {
-            sun_dir: Vec3::Y,
-            sun_rgb: Vec3::new(2.0, 1.5, 1.0),
-            ambient_rgb: Vec3::new(0.1, 0.2, 0.3),
-            lights: Vec::new(),
-        };
-        let (ndotl, shadow, ao) = (0.5, 1.0, 0.75);
-        let bounce = Vec3::new(0.05, 0.04, 0.03);
-        let lights = Vec3::new(0.3, 0.0, 0.0);
-        let texel = lighting.texel(ndotl, shadow, ao, bounce, lights);
-        assert_eq!(texel.w, ndotl * shadow);
-        assert_eq!(
-            texel.truncate(),
-            bounce + lighting.ambient_rgb * ao + lights
-        );
-        let expected =
-            lighting.sun_rgb * (ndotl * shadow) + bounce + lighting.ambient_rgb * ao + lights;
-        assert!(
-            (resolve_texel(texel, lighting.sun_rgb) - expected)
-                .abs()
-                .max_element()
-                < 1e-6
-        );
-        // In shadow the alpha is zero and the sun's colour cannot leak in.
-        assert_eq!(lighting.texel(ndotl, 0.0, ao, bounce, lights).w, 0.0);
-    }
-
     #[test]
     fn rgba16_bytes_round_trip() {
         let buf = gradient(4);
@@ -1046,17 +1039,32 @@ mod tests {
         assert_ne!(grid.texel_seed(0, 0, 3, 7), grid.texel_seed(0, 0, 4, 7));
     }
 
+    /// A whole bake with every layer a gradient (HDR values included).
+    fn baked_gradient(res: usize) -> BakedLightmap {
+        BakedLightmap {
+            radiance: gradient(res),
+            sun: vec![gradient(res / 2)],
+            indirect: [gradient(res / 4), gradient(res / 4), gradient(res / 4)],
+        }
+    }
+
+    fn assert_close(a: &LightmapBuffer, b: &LightmapBuffer) {
+        assert_eq!(a.res, b.res);
+        for (x, y) in a.texels.iter().zip(&b.texels) {
+            assert!((*x - *y).abs().max_element() < 1e-2, "{x} vs {y}");
+        }
+    }
+
     #[test]
     fn exr_round_trip_preserves_hdr() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("lm.v2.exr");
-        let buf = gradient(8);
-        store_lightmap(&path, &buf).unwrap();
-        let back = LightmapBuffer::load_exr(&path).unwrap();
-        assert_eq!(back.res, 8);
-        for (a, b) in buf.texels.iter().zip(&back.texels) {
-            assert!((*a - *b).abs().max_element() < 1e-2, "{a} vs {b}");
-        }
+        let baked = baked_gradient(8);
+        store_lightmap(&path, &baked).unwrap();
+        let back = load_baked(&path).unwrap();
+        assert_close(&baked.radiance, &back.radiance);
+        assert_close(&baked.sun[0], &back.sun[0]);
+        assert_close(&baked.indirect[1], &back.indirect[1]);
     }
 
     /// Lightmaps must carry their own sampler rather than inheriting the
@@ -1338,6 +1346,7 @@ mod tests {
             sun_dir: Vec3::Y,
             sun_rgb: Vec3::ZERO,
             ambient_rgb: Vec3::ZERO,
+            arc: engine_api::SunArc::from_noon(Vec3::Y),
             lights: vec![
                 BakedLight::point(Vec3::new(0.0, 2.0, 0.0), Vec3::X, 1.0, 10.0),
                 BakedLight::point(Vec3::new(0.0, 3.0, 0.0), Vec3::Y, 1.0, 10.0),
@@ -1413,18 +1422,15 @@ mod tests {
     /// across platforms.
     #[test]
     fn exr_byte_round_trip_matches_the_file_round_trip() {
-        let buf = gradient(8);
-        let bytes = buf.to_exr_bytes().unwrap();
-        let back = LightmapBuffer::from_exr_bytes(&bytes).unwrap();
-        assert_eq!(back.res, 8);
-        for (a, b) in buf.texels.iter().zip(&back.texels) {
-            assert!((*a - *b).abs().max_element() < 1e-2, "{a} vs {b}");
-        }
+        let baked = baked_gradient(8);
+        let bytes = baked.to_exr_bytes().unwrap();
+        let back = BakedLightmap::from_exr_bytes(&bytes).unwrap();
+        assert_close(&baked.radiance, &back.radiance);
 
         // And the bytes are exactly what the file path writes.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lm.exr");
-        store_lightmap(&path, &buf).unwrap();
+        store_lightmap(&path, &baked).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
@@ -1432,9 +1438,9 @@ mod tests {
     /// degrade to "unbaked", not panic the chunk task.
     #[test]
     fn corrupt_exr_bytes_are_rejected_not_panicked() {
-        assert!(LightmapBuffer::from_exr_bytes(b"not an exr at all").is_err());
-        let truncated = gradient(8).to_exr_bytes().unwrap();
-        assert!(LightmapBuffer::from_exr_bytes(&truncated[..truncated.len() / 2]).is_err());
+        assert!(BakedLightmap::from_exr_bytes(b"not an exr at all").is_err());
+        let truncated = baked_gradient(8).to_exr_bytes().unwrap();
+        assert!(BakedLightmap::from_exr_bytes(&truncated[..truncated.len() / 2]).is_err());
     }
 }
 
@@ -1467,7 +1473,7 @@ mod diag {
             .and_then(|v| v.parse().ok())
             .unwrap_or(LIGHTMAP_FORMAT_VERSION);
         let suffix = format!("_lightmap.v{version}.exr");
-        let sun_rgb = world_sun(root);
+        let env = world_env(root);
 
         let collect = |dir: &str| -> Vec<f32> {
             let mut out = Vec::new();
@@ -1479,16 +1485,16 @@ mod diag {
                 if !path.to_string_lossy().ends_with(&suffix) {
                     continue;
                 }
-                let Ok(buf) = LightmapBuffer::load_exr(&path) else {
+                let Ok(baked) = load_baked(&path) else {
                     continue;
                 };
                 // Uncovered atlas texels are exactly zero and are never
                 // sampled by a fragment; counting them would drown the
                 // histogram in black.
                 out.extend(
-                    buf.texels
-                        .iter()
-                        .map(|&t| luminance(resolve_texel(t, sun_rgb)))
+                    resolved_at_noon(&baked, &env)
+                        .into_iter()
+                        .map(luminance)
                         .filter(|&l| l > 0.0),
                 );
             }
@@ -1583,16 +1589,50 @@ mod diag {
         }
     }
 
-    /// The sun a world's lightmaps were baked under, from its `world.meta`
-    /// (the default environment's if there is none), so a stored texel can
-    /// be resolved the way the shader does.
-    fn world_sun(root: &std::path::Path) -> Vec3 {
+    /// The environment a world's lightmaps were baked under, from its
+    /// `world.meta` (the default one if there is none).
+    fn world_env(root: &std::path::Path) -> EnvironmentData {
         use crate::game::world::terrain::storage::parse_world_meta_from_bytes;
         std::fs::read(root.join("world.meta"))
             .ok()
             .and_then(|bytes| parse_world_meta_from_bytes(&bytes).ok())
-            .map(|meta| meta.environment.sun_radiance())
-            .unwrap_or_else(|| EnvironmentData::default().sun_radiance())
+            .map(|meta| meta.environment)
+            .unwrap_or_default()
+    }
+
+    /// Every radiance texel of a bake resolved at noon, the smaller maps read
+    /// at the nearest texel. The EXR carries no normals, so each surface is
+    /// taken to **face the sun**: an upper bound on every sunlit texel,
+    /// exact on surfaces square to it.
+    fn resolved_at_noon(baked: &BakedLightmap, env: &EnvironmentData) -> Vec<Vec3> {
+        use super::super::baked::resolve;
+        let (sun_dir, _) = env.sun_at(engine_api::NOON);
+        let res = baked.radiance.res;
+        let nearest = |buf: &LightmapBuffer, i: usize| {
+            let (x, y) = (i % res * buf.res / res, i / res * buf.res / res);
+            buf.texels[y * buf.res + x]
+        };
+        (0..res * res)
+            .map(|i| {
+                let intervals: Vec<Vec2> = baked
+                    .sun
+                    .iter()
+                    .flat_map(|l| {
+                        let t = nearest(l, i);
+                        [t.xy(), t.zw()]
+                    })
+                    .collect();
+                let indirect = std::array::from_fn(|k| nearest(&baked.indirect[k], i));
+                resolve(
+                    baked.radiance.texels[i].truncate(),
+                    &intervals,
+                    indirect,
+                    sun_dir,
+                    env,
+                    engine_api::NOON,
+                )
+            })
+            .collect()
     }
 
     /// Dump a baked lightmap as an ASCII luminance map. Diagnostic only:
@@ -1602,18 +1642,13 @@ mod diag {
     #[ignore]
     fn dump_lightmap() {
         let path = std::env::var("LIGHTMAP").expect("set LIGHTMAP=<path to .exr>");
-        let buf = LightmapBuffer::load_exr(std::path::Path::new(&path)).unwrap();
-        let res = buf.res;
+        let baked = load_baked(std::path::Path::new(&path)).unwrap();
+        let res = baked.radiance.res;
         let world = std::env::var("WORLD").unwrap_or_else(|_| "worlds/cafe".into());
-        let sun_rgb = world_sun(std::path::Path::new(&world));
-        let lum = |v: Vec4| luminance(resolve_texel(v, sun_rgb));
+        let resolved = resolved_at_noon(&baked, &world_env(std::path::Path::new(&world)));
+        let lum = |i: usize| luminance(resolved[i]);
 
-        let covered: Vec<f32> = buf
-            .texels
-            .iter()
-            .map(|&t| lum(t))
-            .filter(|&l| l > 0.0)
-            .collect();
+        let covered: Vec<f32> = (0..res * res).map(lum).filter(|&l| l > 0.0).collect();
         let n = covered.len();
         let mean = covered.iter().sum::<f32>() / n.max(1) as f32;
         let mut sorted = covered.clone();
@@ -1621,8 +1656,8 @@ mod diag {
         let pct = |p: f32| sorted[((sorted.len() as f32 - 1.0) * p) as usize];
         println!(
             "res={res} covered={n}/{} ({:.0}%) min={:.4} p05={:.4} p50={:.4} p95={:.4} max={:.4} mean={:.4}",
-            buf.texels.len(),
-            100.0 * n as f32 / buf.texels.len() as f32,
+            (res * res),
+            100.0 * n as f32 / (res * res) as f32,
             sorted.first().unwrap_or(&0.0),
             pct(0.05),
             pct(0.50),
@@ -1658,7 +1693,7 @@ mod diag {
                 let mut cnt = 0;
                 for yy in y..(y + step).min(res) {
                     for xx in x..(x + step).min(res) {
-                        let l = lum(buf.texels[yy * res + xx]);
+                        let l = lum(yy * res + xx);
                         if l > 0.0 {
                             sum += l;
                             cnt += 1;

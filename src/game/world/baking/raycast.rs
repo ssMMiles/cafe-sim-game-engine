@@ -454,28 +454,42 @@ pub fn compute_ao(
 // Indirect Bounce
 // ============================================================================
 
+/// Indirect light split by what lit the surface it bounced off (sun-arc
+/// bake, `docs/SUN_ARC_PLAN.md` §7): each source scales differently with the
+/// time of day, so the walk keeps them apart instead of summing them.
+pub type BounceSplit<const K: usize> = super::lightmap::Reemission<K>;
+
 /// Multi-bounce indirect lighting: cast `n_rays` hemisphere rays from `origin`,
 /// following each ray through up to `bounce_count` reflections.
 ///
-/// Both terrain and scenery re-emit, each with its own albedo, through the
-/// shared [`BakeLighting::reemitted`]. Each bounce accumulates that hit's
-/// re-emission attenuated by the current path throughput, then multiplies
-/// throughput by the hit's albedo so successive bounces contribute
-/// diminishing amounts. Terrain and object texels both *receive* it.
+/// Both terrain and scenery re-emit, each with its own albedo, by the shared
+/// re-emission model ([`BakeLighting::reemitted`]: sun, placed lights and sky,
+/// times albedo). Each bounce accumulates that hit's re-emission attenuated by
+/// the current path throughput, then multiplies throughput by the hit's albedo
+/// so successive bounces contribute diminishing amounts. Terrain and object
+/// texels both *receive* it.
+///
+/// The three sources are accumulated separately ([`BounceSplit`]), and the
+/// sun's for each of `sun_dirs` — one walk, one set of hits, with only the
+/// sun's shadow ray repeated per direction. That is what lets the sun-arc
+/// bake light the indirect term at three times of day for little more than
+/// the cost of one.
 ///
 /// `seed_offset` is a per-texel hash used to rotate the azimuth of the primary
 /// rays and decorrelate the structured golden-ratio pattern across texels,
 /// eliminating stripe artifacts when the result is quantized by the toon shader.
 ///
-/// Returns the average bounce radiance ∈ [0, ∞). Division by `n_rays` is
-/// already applied — the caller multiplies by `bounce_strength`.
-pub fn compute_indirect_bounce(
+/// Returns average bounce radiance per source ∈ [0, ∞). Division by `n_rays`
+/// is already applied — the caller multiplies by `bounce_strength`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_indirect_split<const K: usize>(
     origin: Vec3,
     mesh_origin: Vec3,
     normal: Vec3,
     cache: &BakeHeightCache,
     bvh: &TriangleBvh,
     lighting: &BakeLighting,
+    sun_dirs: [Vec3; K],
     shadow_max_dist: f32,
     n_rays: u32,
     steps: u32,
@@ -483,11 +497,11 @@ pub fn compute_indirect_bounce(
     bounce_count: u32,
     light_shadow_steps: impl Fn(f32) -> u32,
     seed_offset: u32,
-) -> Vec3 {
+) -> BounceSplit<K> {
+    let mut out = BounceSplit::<K>::default();
     if n_rays == 0 || bounce_count == 0 {
-        return Vec3::ZERO;
+        return out;
     }
-    let sun_dir = lighting.sun_dir;
 
     // Rotate the entire hemisphere sample set by a per-texel azimuth so adjacent
     // texels don't share the same 8 directions (prevents correlated stripe patterns).
@@ -496,18 +510,16 @@ pub fn compute_indirect_bounce(
     // Bounce marching uses the full shadow reach, not the (shorter) AO radius:
     // back-of-hill surfaces need to see sunlit terrain up to 4× further away.
     let step_size = shadow_max_dist / steps as f32;
-    let mut accum = Vec3::ZERO;
 
     // Loop-invariant: the frame depends only on the surface normal.
     let (tangent, bitangent) = build_tangent_frame(normal);
 
     for i in 0..n_rays {
-        // Bug fix: for cosine-weighted sampling the cos(θ) term cancels with the
-        // PDF, so we do not need cos_w in the accumulator. The `_cos_w` variable
-        // is retained only to gate the early-exit check.
-        let (dir, _cos_w) =
+        // For cosine-weighted sampling the cos(θ) term cancels with the PDF,
+        // so it is not in the accumulator; it only gates the early exit.
+        let (dir, cos_w) =
             hemisphere_dir_for_seed(i, n_rays, normal, tangent, bitangent, azimuth_offset);
-        if _cos_w <= 0.0 {
+        if cos_w <= 0.0 {
             continue;
         }
 
@@ -568,33 +580,39 @@ pub fn compute_indirect_bounce(
                 (None, None) => break,
             };
 
-            let vis_q = cast_shadow_ray(
-                hit_pos,
-                hit_mesh_pos,
-                sun_dir,
-                cache,
-                bvh,
-                shadow_max_dist,
-                steps,
-            );
-            // What the hit surface sends back: sun, placed lights and sky,
-            // times its albedo. `BakeLighting::reemitted` is shared with the
-            // probe gather so the static and dynamic halves of the world
-            // agree about how bright a lit wall is.
-            //
-            // No cur_cos_w here — it cancels with the PDF for cosine-weighted
+            // What the hit surface sends back, per source, times its albedo
+            // (`BakeLighting::reemitted`), attenuated by the path so far. No
+            // cos_w here: it cancels with the PDF for cosine-weighted
             // hemisphere sampling.
-            accum += lighting.reemitted(hit_mesh_pos, hit_normal, albedo, vis_q, |dir, dist| {
-                cast_shadow_ray_segment(
-                    hit_pos,
-                    hit_mesh_pos,
-                    dir,
-                    dist,
-                    cache,
-                    bvh,
-                    light_shadow_steps(dist),
-                )
-            }) * throughput;
+            let hit = lighting.reemitted(
+                hit_mesh_pos,
+                hit_normal,
+                albedo,
+                sun_dirs,
+                |dir| {
+                    cast_shadow_ray(
+                        hit_pos,
+                        hit_mesh_pos,
+                        dir,
+                        cache,
+                        bvh,
+                        shadow_max_dist,
+                        steps,
+                    )
+                },
+                |dir, dist| {
+                    cast_shadow_ray_segment(
+                        hit_pos,
+                        hit_mesh_pos,
+                        dir,
+                        dist,
+                        cache,
+                        bvh,
+                        light_shadow_steps(dist),
+                    )
+                },
+            );
+            out.add(hit.scaled(throughput));
             throughput *= albedo;
 
             // Resample direction at the hit point using a proper per-bounce
@@ -618,7 +636,96 @@ pub fn compute_indirect_bounce(
         }
     }
 
-    accum / n_rays as f32
+    out.scaled(Vec3::splat(1.0 / n_rays as f32))
+}
+
+/// All indirect light under the lighting's own (noon) sun, summed:
+/// [`compute_indirect_split`] with that one direction. What the tests below
+/// measure the bounce through.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_indirect_bounce(
+    origin: Vec3,
+    mesh_origin: Vec3,
+    normal: Vec3,
+    cache: &BakeHeightCache,
+    bvh: &TriangleBvh,
+    lighting: &BakeLighting,
+    shadow_max_dist: f32,
+    n_rays: u32,
+    steps: u32,
+    scenery_albedo: f32,
+    bounce_count: u32,
+    light_shadow_steps: impl Fn(f32) -> u32,
+    seed_offset: u32,
+) -> Vec3 {
+    compute_indirect_split(
+        origin,
+        mesh_origin,
+        normal,
+        cache,
+        bvh,
+        lighting,
+        [lighting.sun_dir],
+        shadow_max_dist,
+        n_rays,
+        steps,
+        scenery_albedo,
+        bounce_count,
+        light_shadow_steps,
+        seed_offset,
+    )
+    .total()
+}
+
+/// Ambient occlusion and the split bounce at one point, as the sun-arc bake
+/// stores them ([`super::baked::Indirect`]): the sun's bounce at the arc's
+/// `BOUNCE_KEY_TIMES`, everything scaled by `bounce_strength`. Shared by the
+/// CPU terrain and object bakers; `lightmap_bake.wgsl` mirrors it.
+pub fn indirect_at(
+    dda: Vec3,
+    mesh_origin: Vec3,
+    normal: Vec3,
+    cache: &BakeHeightCache,
+    bvh: &TriangleBvh,
+    lighting: &BakeLighting,
+    config: &super::BakeConfig,
+    seed: u32,
+) -> super::baked::Indirect {
+    let ao = compute_ao(
+        dda,
+        mesh_origin,
+        normal,
+        cache,
+        bvh,
+        config.ao_radius,
+        config.ao_rays,
+        config.ao_steps,
+        seed,
+    );
+    let split = compute_indirect_split(
+        dda,
+        mesh_origin,
+        normal,
+        cache,
+        bvh,
+        lighting,
+        lighting.arc.bounce_key_dirs(),
+        config.ao_radius * 4.0,
+        config.bounce_rays,
+        config.shadow_steps,
+        config.scenery_albedo,
+        config.bounce_count,
+        |dist| config.light_shadow_steps(dist),
+        seed,
+    );
+    super::baked::Indirect {
+        ao,
+        lights: split.lights,
+        sky: split.sky,
+        sun: split.sun,
+    }
+    .scale_bounce(config.bounce_strength)
 }
 
 // ============================================================================
@@ -706,6 +813,7 @@ mod indoor {
             sun_rgb: Vec3::ONE,
             ambient_rgb: Vec3::ZERO,
             lights: Vec::new(),
+            arc: engine_api::SunArc::from_noon(dir),
         }
     }
 
@@ -1032,6 +1140,7 @@ mod indoor {
             sun_rgb: Vec3::ZERO,
             ambient_rgb: Vec3::ZERO,
             lights: Vec::new(),
+            arc: engine_api::SunArc::from_noon(Vec3::Y),
         };
         let lamplit = BakeLighting {
             lights: vec![BakedLight::point(
@@ -1106,6 +1215,7 @@ mod indoor {
             sun_rgb: Vec3::ZERO,
             ambient_rgb: Vec3::splat(0.3),
             lights: Vec::new(),
+            arc: engine_api::SunArc::from_noon(Vec3::Y),
         };
         let bounce = compute_indirect_bounce(
             o,
@@ -1330,6 +1440,7 @@ mod cost {
             sun_rgb: Vec3::ONE,
             ambient_rgb: Vec3::ZERO,
             lights: Vec::new(),
+            arc: engine_api::SunArc::from_noon(Vec3::Y),
         }
     }
 

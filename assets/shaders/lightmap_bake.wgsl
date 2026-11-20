@@ -1,16 +1,20 @@
 // GPU compute shader for terrain lightmap baking.
 //
-// Each invocation corresponds to one texel in the output lightmap. It samples
-// the heightmap cache (a flat f32 array extracted on the CPU for the chunk +
-// surrounding ray-reach region), computes sun shadow, hemisphere AO and
-// indirect bounce, then shades with the same model as `BakeLighting::shade`
-// on the CPU and writes one Rgba16Float texel (packed into a vec2<u32>) to
-// the output storage buffer: RGB without the sun, the sun term in A.
+// Each invocation corresponds to one texel of one of a chunk's three maps
+// (`baking/baked.rs`, docs/SUN_ARC_PLAN.md), picked by `u.pass_mode`:
+//   0 – radiance: the direct light of every placed light;
+//   1 – sun map: the sun swept along the day's arc, as two lit intervals;
+//   2 – indirect: AO and the bounce split into lights / sky / sun at the
+//       three key times, raw (`Indirect::to_raw`), blurred and encoded on
+//       the CPU after readback.
+// Same models as the CPU path (`terrain::bake_chunk`, `sun_sweep::sweep`,
+// `raycast::indirect_at`). It samples the heightmap cache (a flat f32 array
+// extracted on the CPU for the chunk + surrounding ray-reach region).
 //
 // Bind group layout (group 0):
 //   binding 0 – heightmap  : read-only storage buffer, Vec<f32>
 //   binding 1 – uniforms   : uniform buffer, BakeUniforms
-//   binding 2 – output     : storage buffer, Vec<vec2<u32>> (one entry per texel)
+//   binding 2 – output     : storage buffer, Vec<vec2<u32>> (`out_stride` entries per texel)
 //   binding 3 – bvh_nodes  : read-only storage buffer, array<BvhNode>
 //   binding 4 – lights     : read-only storage buffer, array<BakedLight>
 //   binding 5 – bvh_tris   : read-only storage buffer, array<BvhTriangle>
@@ -84,8 +88,26 @@ struct BakeUniforms {
     margin: u32,
     // Clamp on a local light's shadow-ray step count (BakeConfig::max_light_shadow_steps).
     max_light_shadow_steps: u32,
-    _pad2: u32,
-    _pad3: u32,
+    // Which map this dispatch bakes (BakePass) and how many vec2<u32>
+    // output entries each texel writes.
+    pass_mode: u32,
+    out_stride: u32,
+    // Sun sweep: samples along the arc and bisection steps per transition.
+    sweep_samples: u32,
+    sweep_refine: u32,
+    // The arc as its sunrise and noon directions: dir(t) = rise·cos(πt) +
+    // noon·sin(πt). Mirrors engine_api::SunArc::dir.
+    rise_x: f32,
+    rise_y: f32,
+    rise_z: f32,
+    noon_x: f32,
+    noon_y: f32,
+    noon_z: f32,
+    // BOUNCE_KEY_TIMES: the sun directions the indirect pass bounces.
+    key_t0: f32,
+    key_t1: f32,
+    key_t2: f32,
+    _pad: u32,
 }
 
 /// Must match `BvhNode` in `baking/bvh.rs`: 32 bytes.
@@ -137,9 +159,9 @@ var<uniform> u: BakeUniforms;
 
 @group(0) @binding(2)
 var<storage, read_write> output: array<vec2<u32>>;
-// One Rgba16Float texel per entry: pack_f16x2(rg), pack_f16x2(b, sun term).
-// RGB is radiance without the direct sun; A is `ndotl × shadow`, which the
-// toon shaders multiply by the scene's sun colour (BakeLighting::texel).
+// Each entry is one Rgba16Float texel: pack_f16x2(rg), pack_f16x2(ba). A
+// texel of the indirect pass writes four (its raw layers), at
+// `pixel * out_stride + k`.
 
 @group(0) @binding(3)
 var<storage, read> bvh_nodes: array<BvhNode>;
@@ -679,8 +701,40 @@ fn hemisphere_dir(seed: u32, n_total: u32, normal: vec3<f32>, tf: TangentFrame, 
 // Indirect bounce
 // ----------------------------------------------------------------------------
 
+/// Unit direction toward the sun at day fraction `t`. Mirrors
+/// `engine_api::SunArc::dir`.
+fn sun_dir_at(t: f32) -> vec3<f32> {
+    let rise = vec3<f32>(u.rise_x, u.rise_y, u.rise_z);
+    let noon = vec3<f32>(u.noon_x, u.noon_y, u.noon_z);
+    return normalize(rise * cos(PI * t) + noon * sin(PI * t));
+}
+
+/// The bounce split by what lit the surface it came off. Mirrors
+/// `raycast::BounceSplit`.
+struct BounceSplit {
+    lights: vec3<f32>,
+    sky: vec3<f32>,
+    sun0: vec3<f32>,
+    sun1: vec3<f32>,
+    sun2: vec3<f32>,
+}
+
+/// Re-emitted sun radiance at a hit for one sun direction (`ndotl × vis ×
+/// sun_rgb`, before albedo).
+fn sun_at_hit(hit_pos: vec3<f32>, hit_mesh_pos: vec3<f32>, hn: vec3<f32>, sun_dir: vec3<f32>) -> vec3<f32> {
+    let ndotl = max(dot(hn, sun_dir), 0.0);
+    if ndotl <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let sun_rgb = vec3<f32>(u.sun_r, u.sun_g, u.sun_b);
+    return sun_rgb * (ndotl * cast_shadow_ray(hit_pos, hit_mesh_pos, sun_dir));
+}
+
 /// Multi-bounce indirect lighting: cast `bounce_rays` hemisphere rays from
-/// origin and follow each path through up to `bounce_count` terrain reflections.
+/// origin and follow each path through up to `bounce_count` reflections,
+/// accumulating each hit's re-emission per source — placed lights, sky, and
+/// the sun at each of the three key times — so the runtime can scale them
+/// separately with the time of day. Mirrors `raycast::compute_indirect_split`.
 ///
 /// Throughput is multiplied by the hit's albedo at each bounce — a colour,
 /// read from the paint map for terrain hits — so successive bounces
@@ -689,11 +743,20 @@ fn hemisphere_dir(seed: u32, n_total: u32, normal: vec3<f32>, tf: TangentFrame, 
 /// `texel_seed` is a per-texel hash used to rotate the hemisphere sample azimuth
 /// and decorrelate the structured golden-ratio pattern across texels, preventing
 /// correlated stripe artifacts when the toon quantizer bands the result.
-fn compute_bounce(origin: vec3<f32>, mesh_origin: vec3<f32>, normal: vec3<f32>, texel_seed: u32) -> vec3<f32> {
+fn compute_bounce_split(origin: vec3<f32>, mesh_origin: vec3<f32>, normal: vec3<f32>, texel_seed: u32) -> BounceSplit {
+    var out: BounceSplit;
+    out.lights = vec3<f32>(0.0);
+    out.sky = vec3<f32>(0.0);
+    out.sun0 = vec3<f32>(0.0);
+    out.sun1 = vec3<f32>(0.0);
+    out.sun2 = vec3<f32>(0.0);
     if u.bounce_rays == 0u || u.bounce_count == 0u {
-        return vec3<f32>(0.0);
+        return out;
     }
-    let sun_dir = vec3<f32>(u.sun_dir_x, u.sun_dir_y, u.sun_dir_z);
+    let key0 = sun_dir_at(u.key_t0);
+    let key1 = sun_dir_at(u.key_t1);
+    let key2 = sun_dir_at(u.key_t2);
+    let ambient = vec3<f32>(u.ambient_r, u.ambient_g, u.ambient_b);
     // Use the full shadow reach for bounce marching — back-of-hill surfaces
     // need to see sunlit terrain that can be 4× further than ao_radius.
     let step_size = (u.ao_radius * 4.0) / f32(u.shadow_steps);
@@ -702,7 +765,6 @@ fn compute_bounce(origin: vec3<f32>, mesh_origin: vec3<f32>, normal: vec3<f32>, 
     // texels don't share the same ray directions → no correlated stripe patterns.
     let azimuth_offset = float01(hash_u32(texel_seed)) * TAU;
 
-    var accum = vec3<f32>(0.0);
     let tf0    = make_tangent_frame(normal);
     for (var i = 0u; i < u.bounce_rays; i = i + 1u) {
         // Primary ray direction (cosine-weighted sample with per-texel azimuth offset).
@@ -735,7 +797,7 @@ fn compute_bounce(origin: vec3<f32>, mesh_origin: vec3<f32>, normal: vec3<f32>, 
             // Scenery nearer than the terrain re-emits rather than simply
             // absorbing — without this an enclosed interior gets no indirect
             // light at all, since every bounce ray from inside hits the
-            // building. Mirrors raycast::compute_indirect_bounce.
+            // building.
             var bound = u.ao_radius * 4.0;
             if terrain_t >= 0.0 {
                 bound = terrain_t;
@@ -768,23 +830,16 @@ fn compute_bounce(origin: vec3<f32>, mesh_origin: vec3<f32>, normal: vec3<f32>, 
                 break;
             }
 
-            let ndotl_q = max(dot(hn, sun_dir), 0.0);
-            let vis_q   = cast_shadow_ray(hit_pos, hit_mesh_pos, sun_dir);
-            // What the hit surface sends back: the sun, every placed light
-            // that reaches it, and the sky. Mirrors
-            // `BakeLighting::reemitted`, which the CPU bounce and the probe
-            // gather both call — the sky term in particular, which the two
-            // used to disagree about, leaving static scenery darker in shade
-            // than the dynamic objects standing on it.
-            let sun_rgb = vec3<f32>(u.sun_r, u.sun_g, u.sun_b);
-            let ambient = vec3<f32>(u.ambient_r, u.ambient_g, u.ambient_b);
-            let direct  = sun_rgb * (ndotl_q * vis_q)
-                        + local_lights(hit_pos, hit_mesh_pos, hn)
-                        + ambient;
-            // No cur_cos_w — it cancels with the PDF for cosine-weighted
-            // hemisphere sampling.
-            accum = accum + direct * (throughput * hit_albedo);
-            throughput = throughput * hit_albedo;
+            // What the hit surface sends back, per source, times its albedo:
+            // `BakeLighting::reemitted` taken apart. No cos_w — it cancels
+            // with the PDF for cosine-weighted hemisphere sampling.
+            let gain = throughput * hit_albedo;
+            out.lights = out.lights + local_lights(hit_pos, hit_mesh_pos, hn) * gain;
+            out.sky    = out.sky + ambient * gain;
+            out.sun0   = out.sun0 + sun_at_hit(hit_pos, hit_mesh_pos, hn, key0) * gain;
+            out.sun1   = out.sun1 + sun_at_hit(hit_pos, hit_mesh_pos, hn, key1) * gain;
+            out.sun2   = out.sun2 + sun_at_hit(hit_pos, hit_mesh_pos, hn, key2) * gain;
+            throughput = gain;
 
             // Resample direction at hit point using a proper per-bounce hash
             // rather than a cyclic seed shift — avoids correlated directions.
@@ -803,7 +858,131 @@ fn compute_bounce(origin: vec3<f32>, mesh_origin: vec3<f32>, normal: vec3<f32>, 
             }
         }
     }
-    return accum / f32(u.bounce_rays);
+    let inv = 1.0 / f32(u.bounce_rays);
+    out.lights = out.lights * inv;
+    out.sky    = out.sky * inv;
+    out.sun0   = out.sun0 * inv;
+    out.sun1   = out.sun1 * inv;
+    out.sun2   = out.sun2 * inv;
+    return out;
+}
+
+// ----------------------------------------------------------------------------
+// Sun sweep (mirrors sun_sweep::sweep)
+// ----------------------------------------------------------------------------
+
+const MAX_SWEEP: u32 = 64u;
+// An unused interval slot (baked::EMPTY_INTERVAL).
+const EMPTY_T: f32 = 0.5;
+
+/// Whether a surface facing `normal` faces the sun at `t` (and the sun is up).
+fn sun_cares(normal: vec3<f32>, t: f32) -> bool {
+    let d = sun_dir_at(t);
+    return d.y > 0.0 && dot(normal, d) > 0.0;
+}
+
+fn sun_visible(origin: vec3<f32>, mesh_origin: vec3<f32>, t: f32) -> bool {
+    return cast_shadow_ray(origin, mesh_origin, sun_dir_at(t)) > 0.5;
+}
+
+/// Bisect between samples `lo_k` and `lo_k + 1` for the transition; `left`
+/// is the earlier sample's value, which a don't-care midpoint also takes.
+fn sweep_edge(origin: vec3<f32>, mesh_origin: vec3<f32>, normal: vec3<f32>, lo_k: u32, n: u32, left: bool) -> f32 {
+    var lo = (f32(lo_k) + 0.5) / f32(n);
+    var hi = (f32(lo_k) + 1.5) / f32(n);
+    for (var i = 0u; i < u.sweep_refine; i = i + 1u) {
+        let m = 0.5 * (lo + hi);
+        var v = left;
+        if sun_cares(normal, m) {
+            v = sun_visible(origin, mesh_origin, m);
+        }
+        if v == left {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    return 0.5 * (lo + hi);
+}
+
+/// The two longest lit intervals along the arc, in time order, as
+/// (on1, off1, on2, off2); unused slots are EMPTY_T.
+fn sweep_sun(origin: vec3<f32>, mesh_origin: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
+    let n = clamp(u.sweep_samples, 1u, MAX_SWEEP);
+    // -1 = don't care (facing away), 0 = shaded, 1 = lit.
+    var raw: array<i32, 64>;
+    var any = false;
+    for (var k = 0u; k < n; k = k + 1u) {
+        let t = (f32(k) + 0.5) / f32(n);
+        raw[k] = -1;
+        if sun_cares(normal, t) {
+            any = true;
+            raw[k] = select(0, 1, sun_visible(origin, mesh_origin, t));
+        }
+    }
+    if !any {
+        return vec4<f32>(EMPTY_T);
+    }
+    // Fill don't-care samples from the last known value (leading ones from
+    // the first): sun_sweep::fill_dont_care_into.
+    var last = 0;
+    for (var k = 0u; k < n; k = k + 1u) {
+        if raw[k] >= 0 {
+            last = raw[k];
+            break;
+        }
+    }
+    for (var k = 0u; k < n; k = k + 1u) {
+        if raw[k] >= 0 {
+            last = raw[k];
+        }
+        raw[k] = last;
+    }
+
+    // Walk the lit runs, keeping the two longest.
+    var best = vec4<f32>(EMPTY_T);
+    var len0 = -1.0;
+    var len1 = -1.0;
+    var k = 0u;
+    loop {
+        if k >= n {
+            break;
+        }
+        if raw[k] == 0 {
+            k = k + 1u;
+            continue;
+        }
+        let s = k;
+        loop {
+            if k >= n || raw[k] == 0 {
+                break;
+            }
+            k = k + 1u;
+        }
+        let e = k;
+        var on = 0.0;
+        if s > 0u {
+            on = sweep_edge(origin, mesh_origin, normal, s - 1u, n, false);
+        }
+        var off = 1.0;
+        if e < n {
+            off = sweep_edge(origin, mesh_origin, normal, e - 1u, n, true);
+        }
+        let len = off - on;
+        if len > len0 {
+            len1 = len0;
+            best = vec4<f32>(on, off, best.x, best.y);
+            len0 = len;
+        } else if len > len1 {
+            best = vec4<f32>(best.x, best.y, on, off);
+            len1 = len;
+        }
+    }
+    // Time order, as the CPU's keep_longest leaves them.
+    if len1 >= 0.0 && best.z < best.x {
+        best = vec4<f32>(best.z, best.w, best.x, best.y);
+    }
+    return best;
 }
 
 // ----------------------------------------------------------------------------
@@ -831,7 +1010,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let wx = f32(gx) / f32(span) * u.chunk_world_size;
     let wz = f32(gy) / f32(span) * u.chunk_world_size;
     let surface = vec3<f32>(wx, world_height(wx, wz), wz);
-    let sun_dir = vec3<f32>(u.sun_dir_x, u.sun_dir_y, u.sun_dir_z);
     let normal  = world_normal(wx, wz);
 
     // Two ray origins (see raycast.rs): the terrain march starts 0.5 up so
@@ -841,28 +1019,34 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let origin      = surface + vec3<f32>(0.0, 0.5, 0.0);
     let mesh_origin = surface + normal * 0.02;
 
-    let shadow  = cast_shadow_ray(origin, mesh_origin, sun_dir);
     // Per-texel hemisphere rotation, shared by AO and bounce, and keyed by
     // world texel (ChunkBakeGrid::texel_seed) so seams agree.
     let texel_seed: u32 = bitcast<u32>(gx) * 1000003u + bitcast<u32>(gy) * 2654435761u;
-    let ao      = compute_ao(origin, mesh_origin, normal, texel_seed);
-    let ndotl   = max(dot(normal, sun_dir), 0.0);
+    let out_idx = pixel_idx * u.out_stride;
 
-    let bounce = compute_bounce(origin, mesh_origin, normal, texel_seed);
-
-    // Same model as BakeLighting::texel on the CPU: AO shapes only the
-    // ambient term; the direct sun is attenuated by the shadow ray alone and
-    // goes to alpha as a bare term — its colour is applied by the toon
-    // shaders at runtime. (`u.sun_*` is still used by `compute_bounce`.)
-    let ambient_rgb = vec3<f32>(u.ambient_r, u.ambient_g, u.ambient_b);
-    var radiance = u.bounce_strength * bounce + ambient_rgb * ao;
-
-    // Placed point/spot lights, each occluded only by geometry between this
-    // texel and the light itself.
-    radiance = radiance + local_lights(origin, mesh_origin, normal);
-
-    output[pixel_idx] = vec2<u32>(
-        pack_f16x2(radiance.rg),
-        pack_f16x2(vec2<f32>(radiance.b, ndotl * shadow)),
-    );
+    if u.pass_mode == 0u {
+        // Placed point/spot lights, each occluded only by geometry between
+        // this texel and the light itself. Alpha unused.
+        let lights = local_lights(origin, mesh_origin, normal);
+        output[out_idx] = vec2<u32>(pack_f16x2(lights.rg), pack_f16x2(vec2<f32>(lights.b, 1.0)));
+    } else if u.pass_mode == 1u {
+        let iv = sweep_sun(origin, mesh_origin, normal);
+        output[out_idx] = vec2<u32>(pack_f16x2(iv.xy), pack_f16x2(iv.zw));
+    } else {
+        // AO shapes only the ambient term; everything is scaled by
+        // bounce_strength except AO (raycast::indirect_at).
+        let ao = compute_ao(origin, mesh_origin, normal, texel_seed);
+        let b  = compute_bounce_split(origin, mesh_origin, normal, texel_seed);
+        let k  = u.bounce_strength;
+        let lights = b.lights * k;
+        let sky    = b.sky * k;
+        let s0 = b.sun0 * k;
+        let s1 = b.sun1 * k;
+        let s2 = b.sun2 * k;
+        // Indirect::to_raw: (lights, ao) (sky, s0.r) (s0.gb, s1.rg) (s1.b, s2).
+        output[out_idx]      = vec2<u32>(pack_f16x2(lights.rg), pack_f16x2(vec2<f32>(lights.b, ao)));
+        output[out_idx + 1u] = vec2<u32>(pack_f16x2(sky.rg), pack_f16x2(vec2<f32>(sky.b, s0.r)));
+        output[out_idx + 2u] = vec2<u32>(pack_f16x2(s0.gb), pack_f16x2(s1.rg));
+        output[out_idx + 3u] = vec2<u32>(pack_f16x2(vec2<f32>(s1.b, s2.r)), pack_f16x2(s2.gb));
+    }
 }

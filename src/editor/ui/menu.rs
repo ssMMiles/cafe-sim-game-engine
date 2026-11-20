@@ -186,6 +186,21 @@ pub fn menu_bar(ui: &mut egui::Ui, panels: &mut Panels) {
                     ui.close();
                 }
             }
+            ui.separator();
+            if ui
+                .button("Analyse sun arc")
+                .on_hover_text(
+                    "Diagnostic for the sun-arc bake: sweeps the bake region's shadows \
+                     densely along the day and reports how many lit intervals a texel \
+                     needs and how well each sample count does. Writes \
+                     sun-arc-<commit>-<secs>.md and .exr to the working directory. \
+                     Bakes nothing. docs/SUN_ARC_PLAN.md §11",
+                )
+                .clicked()
+            {
+                panels.actions.write(EditorAction::AnalyseSunArc);
+                ui.close();
+            }
         });
 
         ui.menu_button("Plugins", |ui| {

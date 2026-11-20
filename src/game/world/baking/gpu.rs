@@ -50,12 +50,14 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use super::baked::{self, BakedLightmap, RAW_INDIRECT_LAYERS};
 use super::bvh::{BvhNode, BvhTriangle, TriangleBvh};
 use super::lightmap::{
     BakeLighting, BakedLight, ChunkBakeGrid, LightmapBuffer, LightmapLocation, store_lightmap,
     terrain_lightmap_location,
 };
-use super::terrain::extract_bake_cache;
+use super::sun_sweep::{SWEEP_REFINE, SWEEP_SAMPLES};
+use super::terrain::TerrainGrids;
 use super::{BakeConfig, BakeRegion};
 use crate::game::world::{
     objects::CHUNK_WORLD_SIZE,
@@ -171,8 +173,56 @@ pub struct BakeUniformsData {
     /// the WGSL, which silently desynced the GPU terrain bake from the CPU
     /// paths the moment `BakeConfig::max_light_shadow_steps` changed.
     pub max_light_shadow_steps: u32,
-    pub _pad2: u32,
-    pub _pad3: u32,
+    /// Which map this dispatch bakes ([`BakePass`]).
+    pub pass_mode: u32,
+    /// `vec2<u32>` output entries per texel: 1 for the radiance and sun maps
+    /// (four f16s), 4 for the raw indirect (sixteen).
+    pub out_stride: u32,
+    /// Sun sweep: samples and bisection steps (`sun_sweep`).
+    pub sweep_samples: u32,
+    pub sweep_refine: u32,
+    /// The sun arc as its sunrise and noon directions (`SunArc::rise/noon`):
+    /// `dir(t) = rise·cos(πt) + noon·sin(πt)`.
+    pub rise_x: f32,
+    pub rise_y: f32,
+    pub rise_z: f32,
+    pub noon_x: f32,
+    pub noon_y: f32,
+    pub noon_z: f32,
+    /// `BOUNCE_KEY_TIMES`, the sun directions the indirect pass bounces.
+    pub key_t0: f32,
+    pub key_t1: f32,
+    pub key_t2: f32,
+    pub _pad: u32,
+}
+
+/// The three maps of a terrain bake (`baked` module table), one GPU pass
+/// each, on their own grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BakePass {
+    Radiance = 0,
+    Sun = 1,
+    Indirect = 2,
+}
+
+impl BakePass {
+    pub const ALL: [Self; 3] = [Self::Radiance, Self::Sun, Self::Indirect];
+
+    pub fn grid(self, grids: &TerrainGrids) -> ChunkBakeGrid {
+        match self {
+            Self::Radiance => grids.radiance,
+            Self::Sun => grids.sun,
+            Self::Indirect => grids.indirect,
+        }
+    }
+
+    /// `vec2<u32>` per texel in the output buffer.
+    pub fn out_stride(self) -> u32 {
+        match self {
+            Self::Radiance | Self::Sun => 1,
+            Self::Indirect => RAW_INDIRECT_LAYERS as u32,
+        }
+    }
 }
 
 // ============================================================================
@@ -230,15 +280,18 @@ pub struct GpuBakeChunkJob {
 pub struct BakeReadbackTag {
     pub chunk_x: i32,
     pub chunk_y: i32,
-    pub grid: ChunkBakeGrid,
+    pub pass: BakePass,
+    pub grids: TerrainGrids,
     pub material_handle: AssetId<TerrainMaterial>,
     pub dest: LightmapLocation,
 }
 
-/// One terrain chunk waiting to be dispatched (no GPU buffer allocated yet).
+/// One terrain chunk's pass waiting to be dispatched (no GPU buffer allocated yet).
 struct GpuBakeQueueEntry {
     chunk_x: i32,
     chunk_y: i32,
+    pass: BakePass,
+    grids: TerrainGrids,
     grid: ChunkBakeGrid,
     uniforms_data: BakeUniformsData,
     heightmap_bytes: Vec<f32>,
@@ -250,6 +303,32 @@ struct GpuBakeQueueEntry {
     material_handle: AssetId<TerrainMaterial>,
     dest: LightmapLocation,
 }
+
+/// A chunk's maps as their passes' readbacks arrive, until all three have.
+#[derive(Default)]
+pub struct PartialBake {
+    radiance: Option<LightmapBuffer>,
+    sun: Option<Vec<LightmapBuffer>>,
+    indirect: Option<[LightmapBuffer; 3]>,
+}
+
+impl PartialBake {
+    /// The finished bake once every pass is in.
+    fn take_complete(&mut self) -> Option<BakedLightmap> {
+        if self.radiance.is_none() || self.sun.is_none() || self.indirect.is_none() {
+            return None;
+        }
+        Some(BakedLightmap {
+            radiance: self.radiance.take()?,
+            sun: self.sun.take()?,
+            indirect: self.indirect.take()?,
+        })
+    }
+}
+
+/// Chunks with some but not all passes read back.
+#[derive(Resource, Default)]
+pub struct GpuBakeAssembly(pub std::collections::HashMap<(i32, i32), PartialBake>);
 
 /// Serial dispatch queue — holds all remaining chunks that have not yet had a
 /// GPU buffer allocated. The front entry is dispatched when the previous
@@ -367,6 +446,7 @@ pub fn add_gpu_baking_to_app(app: &mut App) {
     app.init_resource::<GpuBakePending>();
     app.init_resource::<GpuBakeProcessed>();
     app.init_resource::<GpuBakeQueue>();
+    app.init_resource::<GpuBakeAssembly>();
 
     // ReadbackComplete is fired via world.trigger() (global), not trigger_targets,
     // so we must register a global observer here — entity-level .observe() won't fire.
@@ -425,6 +505,7 @@ pub fn enqueue_terrain_bake_jobs(
     )>,
     processed: &mut GpuBakeProcessed,
     queue: &mut GpuBakeQueue,
+    assembly: &mut GpuBakeAssembly,
     lighting: &BakeLighting,
     bvh: &Arc<TriangleBvh>,
     paint: &crate::game::world::terrain::paint::PaintmapData,
@@ -434,9 +515,12 @@ pub fn enqueue_terrain_bake_jobs(
     // and discard any leftover entries from an interrupted previous bake.
     processed.0.clear();
     queue.pending.clear();
+    assembly.0.clear();
 
-    let grid = ChunkBakeGrid::new(config);
+    let grids = TerrainGrids::new(config);
     let ray_reach = config.ao_radius * 4.0;
+    let (rise, noon) = (lighting.arc.rise(), lighting.arc.noon());
+    let [key_t0, key_t1, key_t2] = engine_api::BOUNCE_KEY_TIMES;
 
     for (chunk, material_handle) in chunk_query.iter() {
         if !region.contains_chunk(chunk.chunk_x, chunk.chunk_y)
@@ -447,17 +531,18 @@ pub fn enqueue_terrain_bake_jobs(
             continue;
         }
 
-        let cache = extract_bake_cache(heightmap, grid, chunk.chunk_x, chunk.chunk_y, ray_reach)
+        let cache = grids
+            .extract_cache(heightmap, chunk.chunk_x, chunk.chunk_y, ray_reach)
             .with_paint(paint, palette);
 
-        let uniforms_data = BakeUniformsData {
+        let base = BakeUniformsData {
             cache_min_x: cache.cache_min_x(),
             cache_min_z: cache.cache_min_z(),
             tile_size_x: cache.tile_size.0,
             tile_size_z: cache.tile_size.1,
             cache_stride: cache.stride() as u32,
             cache_depth: cache.depth() as u32,
-            terrain_resolution: grid.res as u32,
+            terrain_resolution: 0,
             ao_rays: config.ao_rays,
             chunk_index_x: chunk.chunk_x,
             chunk_index_y: chunk.chunk_y,
@@ -483,28 +568,52 @@ pub fn enqueue_terrain_bake_jobs(
             ambient_g: lighting.ambient_rgb.y,
             ambient_b: lighting.ambient_rgb.z,
             num_lights: lighting.lights.len() as u32,
-            margin: grid.margin as u32,
+            margin: 0,
             max_light_shadow_steps: config.max_light_shadow_steps.max(4),
-            _pad2: 0,
-            _pad3: 0,
+            pass_mode: 0,
+            out_stride: 1,
+            sweep_samples: SWEEP_SAMPLES as u32,
+            sweep_refine: SWEEP_REFINE,
+            rise_x: rise.x,
+            rise_y: rise.y,
+            rise_z: rise.z,
+            noon_x: noon.x,
+            noon_y: noon.y,
+            noon_z: noon.z,
+            key_t0,
+            key_t1,
+            key_t2,
+            _pad: 0,
         };
 
         let (heights, albedo) = cache.into_parts();
-        queue.pending.push_back(GpuBakeQueueEntry {
-            chunk_x: chunk.chunk_x,
-            chunk_y: chunk.chunk_y,
-            grid,
-            uniforms_data,
-            heightmap_bytes: heights,
-            albedo_bytes: albedo,
-            bvh: bvh.clone(),
-            material_handle: material_handle.id(),
-            dest: terrain_lightmap_location(terrain_world, chunk.chunk_x, chunk.chunk_y),
-            lights: lighting.lights.clone(),
-        });
+        let dest = terrain_lightmap_location(terrain_world, chunk.chunk_x, chunk.chunk_y);
+        for pass in BakePass::ALL {
+            let grid = pass.grid(&grids);
+            queue.pending.push_back(GpuBakeQueueEntry {
+                chunk_x: chunk.chunk_x,
+                chunk_y: chunk.chunk_y,
+                pass,
+                grids,
+                grid,
+                uniforms_data: BakeUniformsData {
+                    terrain_resolution: grid.res as u32,
+                    margin: grid.margin as u32,
+                    pass_mode: pass as u32,
+                    out_stride: pass.out_stride(),
+                    ..base
+                },
+                heightmap_bytes: heights.clone(),
+                albedo_bytes: albedo.clone(),
+                bvh: bvh.clone(),
+                material_handle: material_handle.id(),
+                dest: dest.clone(),
+                lights: lighting.lights.clone(),
+            });
+        }
     }
 
-    let total = queue.pending.len();
+    let total = queue.pending.len() / BakePass::ALL.len();
     info!(
         "GPU terrain bake queued {total} chunks (parallel_chunks={}, resolution={}). \
          Dispatching will begin next frame.",
@@ -529,8 +638,9 @@ fn dispatch_chunk(
 ) {
     let padded = entry.grid.padded() as u32;
     let texel_count = (padded * padded) as usize;
-    // One `vec2<u32>` per texel: four packed f16s, i.e. an Rgba16Float texel.
-    let byte_count = texel_count * 2 * std::mem::size_of::<u32>();
+    // `out_stride` `vec2<u32>`s per texel: four packed f16s each.
+    let byte_count =
+        texel_count * entry.pass.out_stride() as usize * 2 * std::mem::size_of::<u32>();
 
     // COPY_SRC is required by GpuReadbackPlugin so it can copy results to CPU.
     let mut out_buf = ShaderBuffer::with_size(byte_count as u64, RenderAssetUsages::RENDER_WORLD);
@@ -584,13 +694,14 @@ pub fn top_up_gpu_bake(
     while queue.in_flight < config.gpu_parallel_chunks && !queue.pending.is_empty() {
         let entry = queue.pending.pop_front().unwrap();
         let remaining = queue.pending.len();
+        let (pass, grids) = (entry.pass, entry.grids);
         let total_strips = (entry.grid.padded() as u32).div_ceil(config.dispatch_strip_rows);
         let chunk_x = entry.chunk_x;
         let chunk_y = entry.chunk_y;
 
         info!(
-            "GPU terrain bake: dispatching chunk ({}, {}) — {} strips of {} rows ({} remaining in queue)",
-            chunk_x, chunk_y, total_strips, config.dispatch_strip_rows, remaining,
+            "GPU terrain bake: dispatching chunk ({}, {}) {:?} — {} strips of {} rows ({} remaining in queue)",
+            chunk_x, chunk_y, pass, total_strips, config.dispatch_strip_rows, remaining,
         );
 
         dispatch_chunk(
@@ -607,7 +718,8 @@ pub fn top_up_gpu_bake(
             BakeReadbackTag {
                 chunk_x,
                 chunk_y,
-                grid: chunk_job.grid,
+                pass,
+                grids,
                 material_handle: chunk_job.material_handle,
                 dest: chunk_job.dest.clone(),
             },
@@ -823,6 +935,7 @@ fn handle_bake_complete(
     mut materials: ResMut<Assets<TerrainMaterial>>,
     mut commands: Commands,
     mut queue: ResMut<GpuBakeQueue>,
+    mut assembly: ResMut<GpuBakeAssembly>,
     config: Res<BakeConfig>,
 ) {
     // ReadbackComplete.entity is the entity that had the Readback component.
@@ -840,45 +953,67 @@ fn handle_bake_complete(
     };
 
     let raw_bytes: &[u8] = &trigger.data;
-    let padded = tag.grid.padded();
+    let grid = tag.pass.grid(&tag.grids);
+    let padded = grid.padded();
+    let stride = tag.pass.out_stride() as usize;
 
-    // The shader wrote one Rgba16Float texel (two packed f16 pairs) per entry
-    // of the padded grid.
-    let Some(raw) = LightmapBuffer::from_rgba16_bytes(padded, raw_bytes) else {
+    // The shader wrote `stride` Rgba16Float texels per entry of the pass's
+    // padded grid, interleaved: layer `k` of texel `i` is entry `i·stride + k`.
+    let Some(interleaved) = LightmapBuffer::from_rgba16_bytes_strided(padded, stride, raw_bytes)
+    else {
         error!(
-            "GPU bake readback size mismatch for chunk ({}, {}): expected {} bytes, got {}",
+            "GPU bake readback size mismatch for chunk ({}, {}) {:?}: expected {} bytes, got {}",
             tag.chunk_x,
             tag.chunk_y,
-            padded * padded * 8,
+            tag.pass,
+            padded * padded * stride * 8,
             raw_bytes.len()
         );
         commands.entity(entity).try_despawn();
+        queue.in_flight = queue.in_flight.saturating_sub(1);
         return;
     };
 
-    // Blur to eliminate per-texel Monte Carlo variance before toon
-    // quantization, then drop the margin that let the blur see past the
-    // chunk edge (see `ChunkBakeGrid`).
-    let lightmap = raw.blur(config.blur_radius).crop(tag.grid.margin);
+    // Same post-processing as the CPU path (`terrain::bake_chunk`): blur
+    // what carries Monte Carlo noise on its padded grid, then crop the margin
+    // that let the blur see past the chunk edge (see `ChunkBakeGrid`).
+    let part = assembly.0.entry((tag.chunk_x, tag.chunk_y)).or_default();
+    match tag.pass {
+        BakePass::Radiance => {
+            let [layer] = <[LightmapBuffer; 1]>::try_from(interleaved).ok().unwrap();
+            part.radiance = Some(layer.blur(config.blur_radius).crop(grid.margin));
+        }
+        BakePass::Sun => part.sun = Some(interleaved),
+        BakePass::Indirect => {
+            let raw: [LightmapBuffer; RAW_INDIRECT_LAYERS] = interleaved
+                .into_iter()
+                .map(|l| l.blur(tag.grids.indirect_blur).crop(grid.margin))
+                .collect::<Vec<_>>()
+                .try_into()
+                .ok()
+                .unwrap();
+            part.indirect = Some(baked::encode_indirect(&raw));
+        }
+    }
 
-    // A failed write is logged but the live material still gets the result.
-    if let Err(e) = store_lightmap(&tag.dest, &lightmap) {
-        error!(
-            "GPU bake: failed to save lightmap for chunk ({}, {}): {e}",
-            tag.chunk_x, tag.chunk_y,
+    if let Some(baked) = part.take_complete() {
+        assembly.0.remove(&(tag.chunk_x, tag.chunk_y));
+        // A failed write is logged but the live material still gets the result.
+        if let Err(e) = store_lightmap(&tag.dest, &baked) {
+            error!(
+                "GPU bake: failed to save lightmap for chunk ({}, {}): {e}",
+                tag.chunk_x, tag.chunk_y,
+            );
+        }
+        let handles = baked.into_images().add(&mut images);
+        if let Some(mut mat) = materials.get_mut(tag.material_handle) {
+            handles.apply_to_terrain(&mut mat);
+        }
+        info!(
+            "GPU bake complete for terrain chunk ({}, {})",
+            tag.chunk_x, tag.chunk_y
         );
     }
-
-    let new_handle = images.add(lightmap.into_image());
-
-    if let Some(mut mat) = materials.get_mut(tag.material_handle) {
-        mat.lightmap = new_handle;
-    }
-
-    info!(
-        "GPU bake complete for terrain chunk ({}, {})",
-        tag.chunk_x, tag.chunk_y
-    );
 
     // try_despawn silences the warning if GameEntity cleanup already despawned this entity
     // in the same frame (race between OnExit and ReadbackComplete).
@@ -938,6 +1073,31 @@ mod tests {
             std::mem::size_of::<super::BakeUniformsData>(),
             "BakeUniforms (shader) and BakeUniformsData (Rust) differ in size"
         );
+    }
+
+    /// The bake shader's arc must be engine-api's (`SunArc::dir`) and its
+    /// sweep must keep the CPU's slot count: the GPU and CPU bakes of one
+    /// world have to put shadows at the same times.
+    #[test]
+    fn the_shader_sweeps_the_same_arc_as_the_cpu() {
+        assert!(
+            SHADER_SRC.contains("normalize(rise * cos(PI * t) + noon * sin(PI * t))"),
+            "lightmap_bake.wgsl's sun_dir_at no longer matches SunArc::dir"
+        );
+        assert_eq!(
+            crate::game::world::baking::baked::TERRAIN_SUN_SLOTS,
+            2,
+            "the WGSL sweep keeps exactly two intervals (sweep_sun); change both"
+        );
+        let arc = engine_api::SunArc {
+            noon_azimuth: 30.0,
+            noon_elevation: 50.0,
+        };
+        for t in [0.0f32, 0.2, 0.5, 0.9] {
+            let a = std::f32::consts::PI * t;
+            let wgsl = (arc.rise() * a.cos() + arc.noon() * a.sin()).normalize();
+            assert!((wgsl - arc.dir(t)).length() < 1e-6);
+        }
     }
 
     /// The bake shader must validate with *no* optional capabilities: it is

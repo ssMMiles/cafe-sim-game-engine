@@ -1,7 +1,7 @@
 # Lighting
 
-Status: **current as of 2026-11-19**, at `LIGHTMAP_FORMAT_VERSION = 14`,
-`PROBE_FORMAT_VERSION = 14` and `WORLD_FORMAT_VERSION = 9`. This is the reference for the whole lighting
+Status: **current as of 2026-11-20**, at `LIGHTMAP_FORMAT_VERSION = 16`,
+`PROBE_FORMAT_VERSION = 15` and `WORLD_FORMAT_VERSION = 9`. This is the reference for the whole lighting
 system: how a light becomes a number at bake time, how that number becomes a
 pixel at runtime, which knob to turn for which problem, and what is still
 wrong with it.
@@ -54,18 +54,27 @@ radiance = sun_rgb * (ndotl * shadow)                     // direct sun
          + Σ_lights  color_i * ndotl_i * atten_i * spot_i * vis_i
 ```
 
-**Since v14 the texel stores that in two parts** (`BakeLighting::texel`):
-RGB holds every term *except* the direct sun, and alpha holds the bare sun
-term `ndotl * shadow` in `[0, 1]`. The toon shaders put it back together per
-fragment as `lm.rgb + scene.sun_rgb * lm.a` (`resolve_texel` is the CPU
-mirror), with `sun_rgb` coming from the scene uniform — so the sun's colour
-and intensity are runtime settings for lightmapped geometry and need no
-rebake. This is the first prerequisite of a baked day/night cycle; the
-caveat is that `bounce` still carries the sun it was baked under (a sunlit
-wall's re-emission is baked into its neighbours' RGB), so dialling the sun
-down at runtime leaves the indirect light where it was. Probes have stored
-the sun's visibility separately since v1 of the probe format (§2.3), so the
-two halves of the system now agree on this too.
+**Since v16 a bake stores that as three maps, split by what changes with
+the time of day** (`baking/baked.rs`, `docs/SUN_ARC_PLAN.md`): the placed
+lights' direct light (constant); the **sun map** — when along the world's
+arc each texel sees the sun, as up to two (terrain) or four (objects)
+`(on, off)` day-fraction intervals, swept with 32 shadow rays and bisected;
+and the **indirect map** — AO, the placed lights' bounce, the sky's bounce
+and the sun's bounce at three key times of day. The shaders put it back
+together per fragment at the scene's time `t`
+(`scene_baked_radiance`, `baked::resolve` is the CPU mirror):
+
+```
+radiance(t) = lights_direct + lights_bounce
+            + ambient · sky(t) · ao + sky(t) · sky_bounce
+            + daylight(t) · Σ_k w_k(t) · sun_bounce_k
+            + sun_rgb(t) · max(n·sun_dir(t), 0) · visible(t)
+```
+
+So shadows move with the sun, form shading turns with it, the sky dims to
+`TWILIGHT_SKY` at sunrise and sunset, and placed lights stay on. At `t =
+NOON` this is the single equation above. Probes store the same split
+(§2.3).
 
 | Term | Range | Who computes it | Notes |
 |---|---|---|---|
@@ -264,16 +273,18 @@ already vague by construction (§6.2), so this costs little.
 ### 2.4 Storage
 
 ```
-worlds/{id}/chunks/chunk_X_Y_lightmap.v14.exr
-worlds/{id}/chunks/chunk_X_Y_probes.v14.bin
-worlds/{id}/objects/obj_{id}_{k}_lightmap.v14.exr     # k = sub-mesh index
+worlds/{id}/chunks/chunk_X_Y_lightmap.v16.exr
+worlds/{id}/chunks/chunk_X_Y_probes.v15.bin
+worlds/{id}/objects/obj_{id}_{k}_lightmap.v16.exr     # k = sub-mesh index
 ```
 
-OpenEXR f16 RGBA ZIP16 for lightmaps (RGB without the sun, the sun term in
-A — §1), an rkyv frame for probes. The format version is in the **file
+One multi-layer OpenEXR per lightmap — a named f16 RGBA layer per map
+layer (`radiance`, `sun0..`, `indirect0..2`), layers of different sizes in
+one file since terrain stores its sun map at half and its indirect map at a
+quarter resolution — and an rkyv frame for probes. The format version is in the **file
 name**, so an older bake is skipped rather than misread, and
 `warn_stale_lightmaps` says why. Probes have their own
-`PROBE_FORMAT_VERSION` (14): they shared the lightmap version while every
+`PROBE_FORMAT_VERSION` (15): they shared the lightmap version while every
 change was a lighting-model change that invalidated both, and split off when
 the lattice halved — a change to what a stored cell *index* means, which no
 lightmap texel cares about. A lighting-model change still bumps both. Native
@@ -499,8 +510,11 @@ stability and currently unused.
 `bounce_count 1`, `cpu_lowfreq_downsample 4`,
 `blur_radius 4`, `bake_radius Some(1)`, `probe_rays 48`.
 
-**The CPU terrain bake runs two passes.** AO and indirect bounce were ~95% of
-its ray cost (measured: 329 ns sun / 3347 ns AO / 2829 ns bounce per texel)
+**The CPU terrain bake evaluates its slow terms coarsely.** (Since v16 the
+terrain's indirect map is simply *stored* at a quarter resolution, so it is
+baked on that grid directly and `cpu_lowfreq_downsample` drives only the
+object bake's lattice; the history below still explains why that is safe.)
+AO and indirect bounce were ~95% of its ray cost (measured: 329 ns sun / 3347 ns AO / 2829 ns bounce per texel)
 and both vary over metres, so they are evaluated on a grid
 `cpu_lowfreq_downsample` (default 4) times coarser and bilinearly
 interpolated, while the sun and local-light shadows — the sharp terms the
@@ -639,9 +653,9 @@ has looked at them yet. They are five named constants at the top of
 - **`collect_object_bake_jobs` tests `region.contains_point` on the placed
   root's origin**, so a large object whose origin falls just outside the 3×3
   block is skipped entirely even though most of it is inside.
-- **The GPU terrain path has no `cpu_lowfreq_downsample`** and no
-  `above_terrain` early-out, so native GPU and CPU bakes of the same world
-  differ very slightly in AO. Set `cpu_lowfreq_downsample: 1` for parity.
+- **The GPU terrain path has no `above_terrain` early-out** — slower, the
+  same result. (It used to differ from the CPU in AO too; since v16 both bake
+  the indirect map on the same quarter-resolution grid.)
 
 ### 6.4 Smaller things
 
@@ -682,6 +696,8 @@ What changed in the baked data, and why. Bumping
 | 12 | Re-emission includes the sky, through one shared `BakeLighting::reemitted` — the probe gather already did and the lightmap bounce did not. The object bake lifts its heightmap DDA origin 0.5 up, as the other bakers do; object texels at ground level were losing the sun and every local light on the first step |
 | 13 | A terrain hit re-emits the painted ground's colour: the bounce albedo follows the paint map (terrain painting Phase 4) |
 | 14 | The direct sun moves out of RGB into **alpha** as the bare term `ndotl × shadow`; RGB keeps indirect + ambient×AO + placed lights, and the shader multiplies alpha by the scene's `sun_rgb`. The sun's colour and intensity became runtime settings for lightmapped geometry (§1). EXR is RGBA now |
+| 15 | Alpha is the bare visibility; `ndotl` moved to the shader against the time of day's sun, so form shading turns with it (sun arc phase 0, `docs/SUN_ARC_PLAN.md`) |
+| 16 | The sun-arc bake: three maps per surface in one multi-layer EXR — placed lights' direct light; the sun map of lit intervals along the day; indirect split into lights / sky / sun at three key times plus AO (§1). Probes v15: the sun as an interval and the L1 part's daylight shares |
 
 Runtime changes, which need no re-bake:
 

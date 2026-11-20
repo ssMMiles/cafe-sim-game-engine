@@ -18,7 +18,7 @@
 // control flow. (`dpdx` itself must stay at the top for the same reason.)
 
 import package::shaders::scene::terrain_io::{VertexOutput, FragmentOutput};
-import package::shaders::scene::bindings::scene;
+import package::shaders::scene::bindings::{scene, scene_sun_window, scene_baked_radiance};
 
 // One slice per palette layer, built by `paint::build_palette_array`.
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
@@ -38,10 +38,20 @@ struct TerrainShading {
     use_lightmap: u32,
     // 0 = off, 1 = flat per-layer-id colours, 2 = highlight auto tiles.
     debug: u32,
-    _pad: vec2<f32>,
+    // 1 once a bake's three maps are bound; 0 shades flat.
+    baked: u32,
+    _pad: u32,
 };
 @group(constants::MATERIAL_BIND_GROUP) @binding(104)
 var<uniform> terrain: TerrainShading;
+
+// The lightmap's partners (`baking/baked.rs`): the sun map (half resolution,
+// one layer of two (on, off) intervals) and the indirect map (quarter
+// resolution, three layers). Sampled with lightmap_sampler, same UVs.
+@group(constants::MATERIAL_BIND_GROUP) @binding(107)
+var sun_map: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(108)
+var indirect_map: texture_2d_array<f32>;
 
 // The chunk's paint map: texel (lx, ly) = tile (lx, ly), `Rgba8Unorm`, read
 // with `textureLoad` so ids come back exact. See `paint::paint_image`.
@@ -417,12 +427,23 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
 
     // White = fully lit (unlit debug view / unbaked chunk). The branch tests
     // the uniform directly, so the sample stays in uniform control flow.
-    // The texel is RGB without the direct sun plus the sun term in alpha
-    // (`BakeLighting::texel`, lightmaps v14); the sun's colour is the scene's.
+    // A baked chunk's three maps at the scene's time of day
+    // (`scene_baked_radiance`; `baking/baked.rs` has the layout). Unbaked or
+    // flat-debug chunks are plain white = their painted colour.
+    // The branch tests uniforms only, so the samples and the sun map's
+    // fwidth sit in uniform control flow.
     var radiance = vec3<f32>(1.0);
-    if (terrain.use_lightmap == 1u) {
-        let lm = textureSample(lightmap_texture, lightmap_sampler, in.uv_b);
-        radiance = lm.rgb + scene.sun_rgb.rgb * lm.a;
+    if (terrain.use_lightmap == 1u && terrain.baked == 1u) {
+        let uv = in.uv_b;
+        let lights = textureSample(lightmap_texture, lightmap_sampler, uv).rgb;
+        let s0 = textureSample(sun_map, lightmap_sampler, uv, 0);
+        let w0 = fwidth(s0);
+        let t = scene.day.x;
+        let vis = max(scene_sun_window(t, s0.xy, w0.xy), scene_sun_window(t, s0.zw, w0.zw));
+        let i0 = textureSample(indirect_map, lightmap_sampler, uv, 0);
+        let i1 = textureSample(indirect_map, lightmap_sampler, uv, 1);
+        let i2 = textureSample(indirect_map, lightmap_sampler, uv, 2);
+        radiance = scene_baked_radiance(lights, i0, i1, i2, vis, normalize(in.world_normal));
     }
 
     var shaded = base_color * toon_shade(radiance, scene.curve);

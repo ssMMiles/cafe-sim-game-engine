@@ -1,16 +1,21 @@
 //! Baked lightmap generation for terrain chunks (CPU path).
 //!
-//! The GPU path in `gpu.rs` computes the same texels with the same lighting
-//! model; this is the wasm / fallback implementation.
+//! The GPU path in `gpu.rs` computes the same maps with the same lighting
+//! model; this is the wasm / fallback implementation. A chunk's bake is three
+//! maps on three grids ([`TerrainGrids`], the table in `baked`): the placed
+//! lights' direct light at full resolution, the sun map at half, and the
+//! indirect terms at a quarter — they vary over metres, and the CPU used to
+//! evaluate them that coarsely and interpolate anyway.
 
 use bevy::prelude::*;
 use rayon::prelude::*;
 
+use super::baked::{self, BakedLightmap, Indirect, TERRAIN_SUN_SLOTS};
 use super::bvh::TriangleBvh;
 use super::lightmap::{
     BakeLighting, ChunkBakeGrid, LightmapBuffer, store_lightmap, terrain_lightmap_location,
 };
-use super::{BakeConfig, BakeRegion, raycast};
+use super::{BakeConfig, BakeRegion, raycast, sun_sweep};
 use crate::game::world::{
     objects::CHUNK_WORLD_SIZE,
     terrain::{HeightmapData, TerrainChunk, material::TerrainMaterial, storage::TerrainWorld},
@@ -18,10 +23,9 @@ use crate::game::world::{
 
 /// Bake lightmaps for the loaded terrain chunks inside `region`.
 ///
-/// For each chunk: generates a `BakeConfig::terrain_resolution²` HDR lightmap
-/// of outgoing radiance (see `lightmap.rs` for the model; `bake_chunk` for
-/// the per-chunk work), saves it as EXR and swaps it into the chunk's
-/// material.
+/// For each chunk: bakes its three maps (`bake_chunk`), saves them as one
+/// EXR and swaps them into the chunk's material.
+#[allow(clippy::too_many_arguments)]
 pub fn bake_terrain_lightmaps(
     heightmap: &HeightmapData,
     terrain_world: &TerrainWorld,
@@ -35,7 +39,7 @@ pub fn bake_terrain_lightmaps(
     paint: &crate::game::world::terrain::paint::PaintmapData,
 ) {
     let palette = &terrain_world.metadata.palette;
-    let grid = ChunkBakeGrid::new(config);
+    let grids = TerrainGrids::new(config);
     // Maximum horizontal distance any ray can travel.
     let ray_reach = config.ao_radius * 4.0;
 
@@ -46,12 +50,13 @@ pub fn bake_terrain_lightmaps(
         // A flat heightmap cache covering the chunk + full ray reach in
         // every direction. This replaces per-step HashMap lookups with direct
         // Vec indexing, giving a large speedup in the parallel hot loop.
-        let cache = extract_bake_cache(heightmap, grid, chunk.chunk_x, chunk.chunk_y, ray_reach)
+        let cache = grids
+            .extract_cache(heightmap, chunk.chunk_x, chunk.chunk_y, ray_reach)
             .with_paint(paint, palette);
 
-        let lightmap = bake_chunk(
+        let baked = bake_chunk(
             &cache,
-            grid,
+            grids,
             chunk.chunk_x,
             chunk.chunk_y,
             config,
@@ -62,22 +67,79 @@ pub fn bake_terrain_lightmaps(
         // A failed write is logged but doesn't stop the live material from
         // picking up the result — the bake is still useful for this session.
         let location = terrain_lightmap_location(terrain_world, chunk.chunk_x, chunk.chunk_y);
-        if let Err(e) = store_lightmap(&location, &lightmap) {
+        if let Err(e) = store_lightmap(&location, &baked) {
             error!(
                 "Failed to save terrain lightmap for chunk ({}, {}): {e}",
                 chunk.chunk_x, chunk.chunk_y,
             );
         }
 
-        let new_handle = images.add(lightmap.into_image());
+        let handles = baked.into_images().add(images);
         if let Some(mut mat) = materials.get_mut(material_handle.id()) {
-            mat.lightmap = new_handle;
+            handles.apply_to_terrain(&mut mat);
         }
 
         info!(
             "Baked terrain lightmap for chunk ({}, {})",
             chunk.chunk_x, chunk.chunk_y
         );
+    }
+}
+
+/// The grids a terrain chunk's three maps are baked on. Shared by the CPU
+/// and GPU paths, so both produce maps of the same size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerrainGrids {
+    /// Placed lights' direct light: `terrain_resolution`, with the blur
+    /// margin ([`ChunkBakeGrid`]).
+    pub radiance: ChunkBakeGrid,
+    /// The sun map at half resolution. No margin: it is not blurred —
+    /// transition *times* are exact per texel and vary smoothly between
+    /// texels, so there is no Monte Carlo noise to remove and bilinear
+    /// filtering alone makes the edge slide.
+    pub sun: ChunkBakeGrid,
+    /// Indirect at a quarter resolution, margin = its blur radius.
+    pub indirect: ChunkBakeGrid,
+    /// Box blur radius of the indirect map, in its own texels: the old
+    /// full-resolution `blur_radius` scaled to the coarser grid.
+    pub indirect_blur: u32,
+}
+
+impl TerrainGrids {
+    pub fn new(config: &BakeConfig) -> Self {
+        let radiance = ChunkBakeGrid::new(config);
+        let res = radiance.res;
+        let indirect_blur = (config.blur_radius / 4).max(1);
+        Self {
+            radiance,
+            sun: ChunkBakeGrid {
+                res: (res / 2).max(2),
+                margin: 0,
+            },
+            indirect: ChunkBakeGrid {
+                res: (res / 4).max(2),
+                margin: indirect_blur as usize,
+            },
+            indirect_blur,
+        }
+    }
+
+    /// The heightmap cache every grid's rays need: the widest margin (in
+    /// metres) of the three, plus `ray_reach`.
+    pub fn extract_cache(
+        &self,
+        heightmap: &HeightmapData,
+        chunk_x: i32,
+        chunk_y: i32,
+        ray_reach: f32,
+    ) -> raycast::BakeHeightCache {
+        let metres =
+            |g: &ChunkBakeGrid| g.margin as f32 * CHUNK_WORLD_SIZE / (g.res - 1).max(1) as f32;
+        let widest = [self.radiance, self.sun, self.indirect]
+            .into_iter()
+            .max_by(|a, b| metres(a).total_cmp(&metres(b)))
+            .unwrap_or(self.radiance);
+        extract_bake_cache(heightmap, widest, chunk_x, chunk_y, ray_reach)
     }
 }
 
@@ -112,196 +174,125 @@ pub fn extract_bake_cache(
     )
 }
 
-/// Bake one chunk's lightmap on `grid` from a heightmap cache that covers
-/// the chunk plus the full ray reach. Returns the finished `grid.res²`
-/// buffer: blurred on the padded grid, then cropped (see [`ChunkBakeGrid`]).
+/// Bake one chunk's three maps from a heightmap cache that covers the chunk
+/// plus the full ray reach ([`TerrainGrids::extract_cache`]).
 pub fn bake_chunk(
     cache: &raycast::BakeHeightCache,
-    grid: ChunkBakeGrid,
+    grids: TerrainGrids,
     chunk_x: i32,
     chunk_y: i32,
     config: &BakeConfig,
     lighting: &BakeLighting,
     bvh: &TriangleBvh,
-) -> LightmapBuffer {
-    let sun_dir = lighting.sun_dir;
-    let padded = grid.padded();
-
-    // Geometry at a padded texel coordinate (which may sit fractionally past
-    // the last texel, for the coarse grid's outer edge).
-    let surface_at = |px: f32, py: f32| {
-        let Vec2 { x: wx, y: wz } = grid.world_xz(chunk_x, chunk_y, px, py);
+) -> BakedLightmap {
+    // Geometry at a texel of `grid`: the two ray origins and the normal. The
+    // terrain march starts 0.5 up so the coarse DDA (~1.25-unit steps) can't
+    // re-hit the ground it left, while the exact triangle test starts right
+    // at the surface so a crate resting on the ground still shadows it.
+    let surface_at = |grid: ChunkBakeGrid, px: usize, py: usize| {
+        let Vec2 { x: wx, y: wz } = grid.world_xz(chunk_x, chunk_y, px as f32, py as f32);
         let surface = Vec3::new(wx, cache.sample_height(wx, wz), wz);
         let (normal, _slope) = cache.sample_normal(wx, wz);
-        // Two ray origins: the terrain march starts 0.5 up so the coarse
-        // DDA (~1.25-unit steps) can't re-hit the ground it left, while
-        // the exact triangle test starts right at the surface so a crate
-        // resting on the ground still shadows it.
         (surface + Vec3::Y * 0.5, surface + normal * 0.02, normal)
     };
+    let per_texel = |grid: ChunkBakeGrid| {
+        let n = grid.padded();
+        (0..n * n).into_par_iter().map(move |i| (i % n, i / n))
+    };
 
-    // ── Low-frequency pass: ambient occlusion and indirect bounce ──
-    //
-    // These two are ~95% of the CPU bake's ray cost and both vary over
-    // metres, not texels: AO integrates a 20 m hemisphere and bounce a
-    // 80 m one. Sampling them every texel buys detail that the
-    // `blur_radius` box blur then immediately destroys — at the default
-    // 16 texels/m and radius 4, the finished lightmap is already smeared
-    // over 25 cm. So they are evaluated on a grid `downsample` times
-    // coarser and bilinearly interpolated, which costs `downsample²`
-    // fewer rays for a result the blur makes near-indistinguishable.
-    //
-    // The sun shadow and local-light shadows stay at full resolution:
-    // those are the sharp, high-frequency terms the toon bands key off.
-    //
-    // Set `cpu_lowfreq_downsample` to 1 for texel-exact parity with the
-    // GPU path, which does not do this.
-    let step = config.cpu_lowfreq_downsample.max(1) as usize;
-    // +2 so the bilinear tap at the last texel always has a right/bottom
-    // neighbour to read.
-    let cg = (padded - 1) / step + 2;
-    let low_freq: Vec<(f32, Vec3)> = (0..cg * cg)
-        .into_par_iter()
-        .map(|i| {
-            let gx = i % cg;
-            let gy = i / cg;
-            let (origin, mesh_origin, normal) = surface_at((gx * step) as f32, (gy * step) as f32);
+    // ── Placed lights, direct: the sharp term, full resolution ──
+    // Each light is occluded only by geometry between the texel and the
+    // light itself. Alpha is unused.
+    let g = grids.radiance;
+    let radiance = if lighting.lights.is_empty() {
+        LightmapBuffer {
+            res: g.padded(),
+            texels: vec![Vec4::new(0.0, 0.0, 0.0, 1.0); g.padded() * g.padded()],
+        }
+    } else {
+        LightmapBuffer {
+            res: g.padded(),
+            texels: per_texel(g)
+                .map(|(px, py)| {
+                    let (origin, mesh_origin, normal) = surface_at(g, px, py);
+                    lighting
+                        .local_lights(mesh_origin, normal, |dir, dist| {
+                            raycast::cast_shadow_ray_segment(
+                                origin,
+                                mesh_origin,
+                                dir,
+                                dist,
+                                cache,
+                                bvh,
+                                config.light_shadow_steps(dist),
+                            )
+                        })
+                        .extend(1.0)
+                })
+                .collect(),
+        }
+    };
+    // Blur away per-texel shadow-ray aliasing before the toon quantiser
+    // sees it, then drop the margin.
+    let radiance = radiance.blur(config.blur_radius).crop(g.margin);
 
-            // Per-sample seed rotating hemisphere azimuths so neighbours
-            // don't share correlated ray directions → no stripes.
-            let seed_offset = grid.texel_seed(chunk_x, chunk_y, gx * step, gy * step);
-
-            let ao = raycast::compute_ao(
+    // ── The sun map: when each texel sees the sun along the day ──
+    let g = grids.sun;
+    let intervals: Vec<Vec2> = per_texel(g)
+        .flat_map_iter(|(px, py)| {
+            let (origin, mesh_origin, normal) = surface_at(g, px, py);
+            let iv = sun_sweep::point_intervals(
                 origin,
                 mesh_origin,
-                normal,
+                Some(normal),
+                &lighting.arc,
                 cache,
                 bvh,
-                config.ao_radius,
-                config.ao_rays,
-                config.ao_steps,
-                seed_offset,
+                config,
+                TERRAIN_SUN_SLOTS,
             );
-            let bounce = raycast::compute_indirect_bounce(
+            iv.into_iter().take(TERRAIN_SUN_SLOTS)
+        })
+        .collect();
+    let sun = baked::sun_layers(g.padded(), &intervals, TERRAIN_SUN_SLOTS);
+
+    // ── Indirect: AO and the split bounce, quarter resolution ──
+    // Per-texel hemisphere rotation keyed by world texel
+    // (`ChunkBakeGrid::texel_seed`), so neighbouring chunks agree at seams.
+    let g = grids.indirect;
+    let texels: Vec<Indirect> = per_texel(g)
+        .map(|(px, py)| {
+            let (origin, mesh_origin, normal) = surface_at(g, px, py);
+            let seed = g.texel_seed(chunk_x, chunk_y, px, py);
+            raycast::indirect_at(
                 origin,
                 mesh_origin,
                 normal,
                 cache,
                 bvh,
                 lighting,
-                config.ao_radius * 4.0,
-                config.bounce_rays,
-                config.shadow_steps,
-                config.scenery_albedo,
-                config.bounce_count,
-                |dist| config.light_shadow_steps(dist),
-                seed_offset,
-            );
-            (ao, bounce)
+                config,
+                seed,
+            )
         })
         .collect();
+    let raw = baked::raw_indirect_layers(g.padded(), &texels)
+        .map(|layer| layer.blur(grids.indirect_blur).crop(g.margin));
+    let indirect = baked::encode_indirect(&raw);
 
-    // ── Full-resolution pass ──
-    // UV layout: U = x (column), V = y (row).
-    // Image data is stored row-major: row ty, column tx.
-    let texels: Vec<Vec4> = (0..padded * padded)
-        .into_par_iter()
-        .map(|i| {
-            let tx = i % padded;
-            let ty = i / padded;
-            let (origin, mesh_origin, normal) = surface_at(tx as f32, ty as f32);
-
-            let (ao, bounce) = sample_low_freq(&low_freq, cg, tx, ty, step);
-
-            let shadow = raycast::cast_shadow_ray(
-                origin,
-                mesh_origin,
-                sun_dir,
-                cache,
-                bvh,
-                config.ao_radius * 4.0,
-                config.shadow_steps,
-            );
-
-            let ndotl = normal.dot(sun_dir).max(0.0);
-
-            // Placed point/spot lights, each occluded only by geometry
-            // between this texel and the light itself.
-            let lights = lighting.local_lights(mesh_origin, normal, |dir, dist| {
-                raycast::cast_shadow_ray_segment(
-                    origin,
-                    mesh_origin,
-                    dir,
-                    dist,
-                    cache,
-                    bvh,
-                    config.light_shadow_steps(dist),
-                )
-            });
-
-            lighting.texel(ndotl, shadow, ao, config.bounce_strength * bounce, lights)
-        })
-        .collect();
-
-    // Blur the raw lightmap to eliminate per-texel Monte Carlo variance before
-    // it reaches the toon shader's band quantizer, then drop the margin.
-    LightmapBuffer {
-        res: padded,
-        texels,
+    BakedLightmap {
+        radiance,
+        sun,
+        indirect,
     }
-    .blur(config.blur_radius)
-    .crop(grid.margin)
-}
-
-/// Bilinearly read the coarse AO/bounce grid at full-resolution texel
-/// `(tx, ty)`. `grid` is `cg × cg` samples taken every `step` texels.
-fn sample_low_freq(
-    grid: &[(f32, Vec3)],
-    cg: usize,
-    tx: usize,
-    ty: usize,
-    step: usize,
-) -> (f32, Vec3) {
-    let fx = tx as f32 / step as f32;
-    let fy = ty as f32 / step as f32;
-    let x0 = (fx.floor() as usize).min(cg - 1);
-    let y0 = (fy.floor() as usize).min(cg - 1);
-    let x1 = (x0 + 1).min(cg - 1);
-    let y1 = (y0 + 1).min(cg - 1);
-    let dx = fx - x0 as f32;
-    let dy = fy - y0 as f32;
-
-    let at = |x: usize, y: usize| grid[y * cg + x];
-    let (a00, b00) = at(x0, y0);
-    let (a10, b10) = at(x1, y0);
-    let (a01, b01) = at(x0, y1);
-    let (a11, b11) = at(x1, y1);
-
-    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let lerp3 = |a: Vec3, b: Vec3, t: f32| a + (b - a) * t;
-    (
-        lerp(lerp(a00, a10, dx), lerp(a01, a11, dx), dy),
-        lerp3(lerp3(b00, b10, dx), lerp3(b01, b11, dx), dy),
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Build a coarse grid whose AO channel is a known linear ramp in x and
-    /// bounce a ramp in y, so interpolation is checkable in closed form.
-    fn ramp_grid(cg: usize, step: usize) -> Vec<(f32, Vec3)> {
-        (0..cg * cg)
-            .map(|i| {
-                let gx = (i % cg) * step;
-                let gy = (i / cg) * step;
-                (gx as f32, Vec3::splat(gy as f32))
-            })
-            .collect()
-    }
-
-    /// Two chunks must bake the same texels along their shared edge.
+    /// Two chunks must bake the same texels along their shared edge, in
+    /// every map.
     ///
     /// Without the bake margin the blur's clamped window biased each side
     /// towards its own edge texel, and in a steep gradient the toon bands
@@ -309,19 +300,17 @@ mod tests {
     /// which sits on the corner of four chunks.
     #[test]
     fn neighbouring_chunks_agree_along_their_shared_edge() {
+        use super::super::lightmap::BakedLight;
         use crate::game::world::terrain::{HeightmapData, storage::EnvironmentData};
 
-        // Small, cheap bake: AO/bounce sampled per texel so the coarse grid
-        // can't introduce its own (interpolation-only) seam differences.
         let config = BakeConfig {
             terrain_resolution: 32,
-            blur_radius: 2,
+            blur_radius: 4,
             ao_radius: 5.0,
             ao_rays: 4,
             ao_steps: 8,
             shadow_steps: 16,
             bounce_rays: 2,
-            cpu_lowfreq_downsample: 1,
             ..Default::default()
         };
         let reach = config.ao_radius * 4.0;
@@ -337,15 +326,17 @@ mod tests {
             }
         }
         let sun_dir = Vec3::new(0.7, 0.35, 0.2).normalize();
-        let lighting = BakeLighting::new(&EnvironmentData::default(), sun_dir, Vec::new());
+        // A lamp right on the seam, so the radiance map has something in it.
+        let lamp = BakedLight::point(Vec3::new(0.0, 8.0, 20.0), Vec3::ONE, 2.0, 30.0);
+        let lighting = BakeLighting::new(&EnvironmentData::default(), sun_dir, vec![lamp]);
         let bvh = TriangleBvh::build(Vec::new());
 
-        let bake = |chunk_x: i32, grid: ChunkBakeGrid| {
-            let cache = extract_bake_cache(&hm, grid, chunk_x, 0, reach);
-            bake_chunk(&cache, grid, chunk_x, 0, &config, &lighting, &bvh)
+        let bake = |chunk_x: i32, grids: TerrainGrids| {
+            let cache = grids.extract_cache(&hm, chunk_x, 0, reach);
+            bake_chunk(&cache, grids, chunk_x, 0, &config, &lighting, &bvh)
         };
-        let res = config.terrain_resolution as usize;
         let seam_gap = |left: &LightmapBuffer, right: &LightmapBuffer| {
+            let res = left.res;
             (0..res)
                 .map(|y| {
                     (left.texels[y * res + res - 1] - right.texels[y * res])
@@ -355,78 +346,41 @@ mod tests {
                 .fold(0.0_f32, f32::max)
         };
 
-        let grid = ChunkBakeGrid::new(&config);
-        let gap = seam_gap(&bake(-1, grid), &bake(0, grid));
-        assert!(gap < 1e-5, "seam texels differ by {gap}");
+        let grids = TerrainGrids::new(&config);
+        let (l, r) = (bake(-1, grids), bake(0, grids));
+        assert!(seam_gap(&l.radiance, &r.radiance) < 1e-5, "radiance seam");
+        assert!(seam_gap(&l.sun[0], &r.sun[0]) < 1e-5, "sun map seam");
+        for k in 0..3 {
+            let gap = seam_gap(&l.indirect[k], &r.indirect[k]);
+            assert!(gap < 1e-5, "indirect layer {k} seam differs by {gap}");
+        }
 
-        // The margin is what buys that: baked bare, the same chunks disagree.
-        let bare = ChunkBakeGrid { res, margin: 0 };
-        let bare_gap = seam_gap(&bake(-1, bare), &bake(0, bare));
+        // The margin is what buys that: baked bare, the blurred maps
+        // disagree.
+        let bare = TerrainGrids {
+            radiance: ChunkBakeGrid {
+                margin: 0,
+                ..grids.radiance
+            },
+            ..grids
+        };
+        let (l, r) = (bake(-1, bare), bake(0, bare));
+        let bare_gap = seam_gap(&l.radiance, &r.radiance);
         assert!(
             bare_gap > 1e-3,
             "expected a visible seam without the margin, got {bare_gap}"
         );
     }
 
-    /// `downsample = 1` must be exactly per-texel sampling — the escape hatch
-    /// for anyone who wants parity with the GPU path.
     #[test]
-    fn downsample_of_one_is_exact_per_texel_sampling() {
-        let res = 16;
-        let step = 1;
-        let cg = (res - 1) / step + 2;
-        let grid = ramp_grid(cg, step);
-        for ty in 0..res {
-            for tx in 0..res {
-                let (ao, bounce) = sample_low_freq(&grid, cg, tx, ty, step);
-                assert_eq!(ao, tx as f32, "ao at ({tx},{ty})");
-                assert_eq!(bounce, Vec3::splat(ty as f32), "bounce at ({tx},{ty})");
-            }
-        }
-    }
-
-    /// A linear field must survive bilinear interpolation untouched, so
-    /// downsampling adds no bias — only loses detail finer than the grid.
-    #[test]
-    fn a_linear_field_is_reproduced_exactly_when_downsampled() {
-        let res = 64;
-        for step in [2usize, 4, 8] {
-            let cg = (res - 1) / step + 2;
-            let grid = ramp_grid(cg, step);
-            for ty in (0..res).step_by(3) {
-                for tx in (0..res).step_by(3) {
-                    let (ao, bounce) = sample_low_freq(&grid, cg, tx, ty, step);
-                    assert!(
-                        (ao - tx as f32).abs() < 1e-3,
-                        "step {step} ao at {tx}: {ao}"
-                    );
-                    assert!(
-                        (bounce - Vec3::splat(ty as f32)).length() < 1e-3,
-                        "step {step} bounce at {ty}: {bounce}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// Every full-resolution texel must have four in-range taps; an
-    /// off-by-one in `cg` would panic mid-bake on the last row/column.
-    #[test]
-    fn every_texel_has_in_range_taps() {
-        for res in [8usize, 16, 17, 100, 1024] {
-            for step in [1usize, 2, 3, 4, 8] {
-                let cg = (res - 1) / step + 2;
-                let grid = vec![(0.5f32, Vec3::splat(0.25)); cg * cg];
-                // Corners and edges are where the indexing breaks.
-                for &(tx, ty) in &[(0, 0), (res - 1, 0), (0, res - 1), (res - 1, res - 1)] {
-                    let (ao, b) = sample_low_freq(&grid, cg, tx, ty, step);
-                    assert_eq!(
-                        (ao, b),
-                        (0.5, Vec3::splat(0.25)),
-                        "res {res} step {step} at ({tx},{ty})"
-                    );
-                }
-            }
-        }
+    fn the_maps_come_out_at_full_half_and_quarter_size() {
+        let config = BakeConfig {
+            terrain_resolution: 64,
+            ..Default::default()
+        };
+        let g = TerrainGrids::new(&config);
+        assert_eq!((g.radiance.res, g.sun.res, g.indirect.res), (64, 32, 16));
+        assert_eq!(g.sun.margin, 0);
+        assert_eq!(g.indirect.margin, g.indirect_blur as usize);
     }
 }

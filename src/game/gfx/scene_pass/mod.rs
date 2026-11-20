@@ -230,6 +230,15 @@ pub struct SceneUniform {
     /// `PROBE_VOLUME_DIMS` as floats in xyz, `PROBE_CELL_SIZE` in w, so the
     /// shader and the bake agree on the lattice.
     pub probe: Vec4,
+    /// The time of day: `(t, daylight(t), sky_light(t), unused)`
+    /// (`docs/SUN_ARC_PLAN.md`).
+    pub day: Vec4,
+    /// Authored ambient radiance in xyz (the baked AO term's colour, before
+    /// `day.z`).
+    pub ambient: Vec4,
+    /// `bounce_key_weights(t)` in xyz: how the sun bounce's three key times
+    /// blend.
+    pub bounce_keys: Vec4,
 }
 
 impl From<&ToonLook> for SceneUniform {
@@ -240,6 +249,9 @@ impl From<&ToonLook> for SceneUniform {
             sun_rgb: look.sun_rgb.extend(0.0),
             curve: look.curve.to_vec4(),
             probe: Vec4::new(w as f32, h as f32, d as f32, PROBE_CELL_SIZE),
+            day: Vec4::new(look.time, look.daylight, look.sky, 0.0),
+            ambient: look.ambient.extend(0.0),
+            bounce_keys: Vec3::from_array(look.bounce_keys).extend(0.0),
         }
     }
 }

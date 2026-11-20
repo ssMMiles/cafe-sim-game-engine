@@ -350,7 +350,8 @@ brief.
 - **Terrain.** One EXR per chunk (`Rgba16Float`, outgoing radiance in
   *lightmap units*, 1.0 = full base colour — RGB without the direct sun, the
   sun term `ndotl × visibility` in alpha, which the shader multiplies by the
-  scene uniform's `sun_rgb`; lightmaps v14, `docs/LIGHTING.md` §1), decoded
+  scene uniform's `sun_rgb` and `ndotl` against its `sun_dir`; lightmaps v15 — since v16 three maps, `baking/baked.rs`,
+  `docs/LIGHTING.md` §1), decoded
   in the chunk's meshing task.
 - **Objects.** One EXR per toon sub-mesh, on UV2 that `uv_unwrap` generates:
   every triangle gets its own atlas cell, and the shared mesh asset is
@@ -555,9 +556,9 @@ Fog and god rays have no keybind; they are checkboxes in the inspector
 
 | Output | Name | Version constant |
 |--------|------|------------------|
-| Terrain lightmap | `worlds/{id}/chunks/chunk_X_Y_lightmap.v14.exr` | `LIGHTMAP_FORMAT_VERSION` 14 |
-| Object lightmap | `worlds/{id}/objects/obj_{id}_{k}_lightmap.v14.exr` | same |
-| Probe grid | `worlds/{id}/chunks/chunk_X_Y_probes.v14.bin` | `PROBE_FORMAT_VERSION` 14 |
+| Terrain lightmap | `worlds/{id}/chunks/chunk_X_Y_lightmap.v16.exr` | `LIGHTMAP_FORMAT_VERSION` 16 |
+| Object lightmap | `worlds/{id}/objects/obj_{id}_{k}_lightmap.v16.exr` | same |
+| Probe grid | `worlds/{id}/chunks/chunk_X_Y_probes.v15.bin` | `PROBE_FORMAT_VERSION` 15 |
 
 The version is part of the file name, so older bakes are skipped (with a
 warning), never misread. On the web, the same strings are OPFS keys.

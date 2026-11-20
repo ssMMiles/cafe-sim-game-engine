@@ -21,7 +21,11 @@ pub struct TerrainShading {
     /// A [`TerrainDebugMode`](crate::editor::lightmap_toggle::TerrainDebugMode)
     /// as a byte: 0 = off, 1 = colour by layer id, 2 = highlight auto tiles.
     pub debug: u32,
-    pub _pad: Vec2,
+    /// 1 once a bake's three maps are bound ([`TerrainMaterial::set_baked_maps`]);
+    /// 0 renders the chunk flat (plain painted colour), as unbaked ground
+    /// always has.
+    pub baked: u32,
+    pub _pad: u32,
 }
 
 impl Default for TerrainShading {
@@ -29,7 +33,8 @@ impl Default for TerrainShading {
         Self {
             use_lightmap: 1,
             debug: 0,
-            _pad: Vec2::ZERO,
+            baked: 0,
+            _pad: 0,
         }
     }
 }
@@ -119,9 +124,10 @@ pub struct TerrainMaterial {
     #[sampler(101)]
     pub layers: Handle<Image>,
 
-    /// Per-chunk baked HDR lightmap: outgoing radiance in lightmap units
-    /// (`Rgba16Float`, see `baking::lightmap`). Defaults to the shared 1×1
-    /// white texel so an unbaked chunk renders fully lit rather than black.
+    /// Per-chunk baked lightmap, the sharp part: placed lights' direct
+    /// light in lightmap units (`baking::baked` has the three-map layout).
+    /// Defaults to the shared 1×1 white texel so the binding is valid before
+    /// a bake; `shading.baked` says whether the maps are real.
     #[texture(102)]
     #[sampler(103)]
     pub lightmap: Handle<Image>,
@@ -136,6 +142,29 @@ pub struct TerrainMaterial {
 
     #[uniform(106)]
     pub palette: TerrainPaletteGpu,
+
+    /// The sun map (half resolution, one layer of two intervals). `None`
+    /// binds the fallback until a bake lands.
+    #[texture(107, dimension = "2d_array")]
+    pub sun_map: Option<Handle<Image>>,
+    /// The indirect map (quarter resolution, three layers).
+    #[texture(108, dimension = "2d_array")]
+    pub indirect: Option<Handle<Image>>,
+}
+
+impl TerrainMaterial {
+    /// Bind a finished bake's three maps and switch baked shading on.
+    pub fn set_baked_maps(
+        &mut self,
+        lightmap: Handle<Image>,
+        sun_map: Handle<Image>,
+        indirect: Handle<Image>,
+    ) {
+        self.lightmap = lightmap;
+        self.sun_map = Some(sun_map);
+        self.indirect = Some(indirect);
+        self.shading.baked = 1;
+    }
 }
 
 /// Terrain is **not** drawn by `MaterialPlugin` any more: `gfx::scene_pass`

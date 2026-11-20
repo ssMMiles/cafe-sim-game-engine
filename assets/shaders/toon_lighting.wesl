@@ -1,11 +1,12 @@
 // Toon fragment shader for placed meshes.
 //
-// All lighting is baked: the lightmap holds outgoing radiance in "lightmap
-// units" (1.0 = full base colour) — ambient×AO, bounce and every placed
-// point/spot light in RGB, and the direct sun's term (`ndotl × visibility`)
-// in alpha, multiplied here by the scene's sun colour so the sun can change
-// without a rebake. Otherwise the runtime does no light evaluation at all:
-// sample, resolve, band, multiply (see docs/LIGHTING.md).
+// All lighting is baked, in "lightmap units" (1.0 = full base colour), as
+// three maps a bake writes per surface (lightmaps v16, `baking/baked.rs`,
+// docs/SUN_ARC_PLAN.md): the placed lights' direct light, the sun map (when
+// along the day each texel sees the sun) and the indirect terms split by
+// what lit them. The runtime combines them with the scene's time of day
+// (`scene_baked_radiance`) and does no other light evaluation: sample,
+// resolve, band, multiply (see docs/LIGHTING.md).
 //
 // Things that move can't carry a lightmap, so they sample the irradiance
 // probe volume instead (`ToonShading.source == 2`): four 3D textures holding
@@ -19,7 +20,10 @@
 // varyings and the per-instance winding flag come from our modules, and
 // nothing here reads bevy_pbr at all.
 import package::shaders::scene::mesh_io::{VertexOutput, FragmentOutput};
-import package::shaders::scene::bindings::{scene, scene_instance_winds_forward, scene_instance_outline_weight};
+import package::shaders::scene::bindings::{
+    scene, scene_instance_winds_forward, scene_instance_outline_weight, scene_sun_window,
+    scene_baked_radiance,
+};
 
 // Mirrors `ToonSurfaceUniform` in engine-api's toon_material.rs.
 struct ToonSurface {
@@ -50,13 +54,25 @@ struct ToonShading {
     source: u32,
     // 1 = flat unlit debug view (Shift+L).
     unlit: u32,
+    // 1 once a bake's three maps are bound; 0 shades flat.
+    baked: u32,
+    _pad: u32,
 };
 @group(constants::MATERIAL_BIND_GROUP) @binding(102)
 var<uniform> toon: ToonShading;
 
-// The probe volume. c0.rgb is the constant term, c0.a the sun visibility;
-// c1..c3 multiply n.x, n.y, n.z. The sampler repeats: cell i lives in texel
-// i mod dims, so world space maps straight onto the texture with no origin.
+// The sun map (two layers of two (on, off) intervals) and the indirect map
+// (three layers), the lightmap's partners. Sampled with lightmap_sampler.
+@group(constants::MATERIAL_BIND_GROUP) @binding(108)
+var sun_map: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(109)
+var indirect_map: texture_2d_array<f32>;
+
+// The probe volume. c0.rgb is the constant term; c1..c3 multiply n.x, n.y,
+// n.z. The alphas are the sun's (on, off) interval (c0, c1), the share of
+// the constant term that is daylight (c2) and of that the sun's bounce (c3)
+// — `ProbeSh::to_f16`. The sampler repeats: cell i lives in texel i mod
+// dims, so world space maps straight onto the texture with no origin.
 @group(constants::MATERIAL_BIND_GROUP) @binding(103)
 var probe_c0: texture_3d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(104)
@@ -216,8 +232,14 @@ fn probe_radiance(world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         probe_channel(s.c0.g, vec3<f32>(s.c1.g, s.c2.g, s.c3.g), n),
         probe_channel(s.c0.b, vec3<f32>(s.c1.b, s.c2.b, s.c3.b), n),
     );
-    let sun = scene.sun_rgb.rgb * (s.c0.a * max(dot(n, scene.sun_dir.xyz), 0.0));
-    return l1 + sun;
+    // The L1 part follows the time of day by the probe's daylight shares
+    // (`ProbeSh::eval_at`); the sun through its interval, with a fixed soft
+    // edge — a probe's interval is coarse in space already.
+    let day = (1.0 - s.c3.a) * scene.day.z + s.c3.a * scene.day.y;
+    let scale = 1.0 - s.c2.a + s.c2.a * day;
+    let vis = scene_sun_window(scene.day.x, vec2<f32>(s.c0.a, s.c1.a), vec2<f32>(0.01));
+    let sun = scene.sun_rgb.rgb * (vis * max(dot(n, scene.sun_dir.xyz), 0.0));
+    return l1 * scale + sun;
 }
 
 // ─── TOON CURVE ──────────────────────────────────────────────────────────
@@ -333,10 +355,26 @@ fn toon_shade(radiance: vec3<f32>, curve: vec4<f32>) -> vec3<f32> {
 // (negative determinant) has its winding — and so `is_front` — reversed.
 // The same normal goes to the edge detector's normal target below, so
 // probe lighting and outlines always describe the same surface.
-// A stored lightmap texel under the scene's current sun: RGB is everything
-// but the direct sun, A the sun term (`BakeLighting::texel`, v14).
-fn lightmap_radiance(lm: vec4<f32>) -> vec3<f32> {
-    return lm.rgb + scene.sun_rgb.rgb * lm.a;
+// A baked surface at the scene's time of day from its three maps. The sun
+// map's edge is antialiased by how fast its stored times change across the
+// screen (fwidth), so a moving shadow edge stays one pixel wide. Called only
+// from a branch on uniforms, so the samples and derivatives sit in uniform
+// control flow (WebGPU/Tint requires it).
+fn lightmap_radiance(uv: vec2<f32>, n: vec3<f32>) -> vec3<f32> {
+    let lights = textureSample(lightmap_texture, lightmap_sampler, uv).rgb;
+    let s0 = textureSample(sun_map, lightmap_sampler, uv, 0);
+    let s1 = textureSample(sun_map, lightmap_sampler, uv, 1);
+    let w0 = fwidth(s0);
+    let w1 = fwidth(s1);
+    let t = scene.day.x;
+    let vis = max(
+        max(scene_sun_window(t, s0.xy, w0.xy), scene_sun_window(t, s0.zw, w0.zw)),
+        max(scene_sun_window(t, s1.xy, w1.xy), scene_sun_window(t, s1.zw, w1.zw)),
+    );
+    let i0 = textureSample(indirect_map, lightmap_sampler, uv, 0);
+    let i1 = textureSample(indirect_map, lightmap_sampler, uv, 1);
+    let i2 = textureSample(indirect_map, lightmap_sampler, uv, 2);
+    return scene_baked_radiance(lights, i0, i1, i2, vis, n);
 }
 
 fn facing_normal(world_normal: vec3<f32>, is_front: bool, instance_index: u32) -> vec3<f32> {
@@ -367,10 +405,9 @@ fn fragment(
     if (toon.unlit == 0u && toon.source == 2u) {
         radiance = probe_radiance(in.world_position.xyz, normalize(facing));
     }
-    if (toon.unlit == 0u && toon.source == 1u) {
+    if (toon.unlit == 0u && toon.source == 1u && toon.baked == 1u) {
 @if(VERTEX_UVS_B) {
-        let lm = textureSample(lightmap_texture, lightmap_sampler, in.uv_b);
-        radiance = lightmap_radiance(lm);
+        radiance = lightmap_radiance(in.uv_b, normalize(facing));
     }
     }
 

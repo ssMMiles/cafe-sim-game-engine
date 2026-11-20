@@ -254,3 +254,32 @@ fn a_broken_shader_is_caught() {
     let path = ModulePath::new(PathOrigin::Absolute, vec!["broken".into()]);
     assert!(wesl::compile(&path, &CompileOptions::default(), &Broken).is_err());
 }
+
+/// `SceneUniform` (Rust) and `SceneUniform` (bindings.wesl) must be the same
+/// size, or every field past the first disagreement reads the wrong offset —
+/// the sun-arc fields (`day`, `ambient`, `bounce_keys`) sit at the end, where
+/// a mismatch would quietly light every surface with the wrong time of day.
+#[test]
+fn scene_uniform_matches_the_shader_struct() {
+    use bevy::render::render_resource::ShaderType;
+    let wgsl = check("shaders::toon_lighting", &[]).expect("toon shader should compile");
+    let module = naga::front::wgsl::parse_str(&wgsl).unwrap();
+    let span = module
+        .types
+        .iter()
+        .find_map(|(_, t)| match (&t.name, &t.inner) {
+            // WESL mangles imported names with their module path.
+            (Some(name), naga::TypeInner::Struct { span, .. })
+                if name.ends_with("SceneUniform") =>
+            {
+                Some(*span)
+            }
+            _ => None,
+        })
+        .expect("shader should declare SceneUniform");
+    assert_eq!(
+        span as u64,
+        crate::game::gfx::scene_pass::SceneUniform::min_size().get(),
+        "SceneUniform (shader) and SceneUniform (Rust) differ in size"
+    );
+}

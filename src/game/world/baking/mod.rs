@@ -19,6 +19,7 @@
 //! - `probes.rs`      — irradiance probes on a world lattice, for dynamic objects
 //! - `gpu.rs`         — GPU compute path for terrain baking (any adapter with compute)
 
+pub mod baked;
 pub mod bvh;
 pub mod gpu;
 pub mod lightmap;
@@ -27,6 +28,8 @@ pub mod objects;
 pub mod pacing;
 pub mod probes;
 pub mod raycast;
+pub mod sun_arc_analysis;
+pub mod sun_sweep;
 pub mod terrain;
 pub mod uv_unwrap;
 
@@ -164,9 +167,11 @@ pub struct BakeConfig {
     pub bounce_strength: f32,
     /// Number of light bounces to simulate per primary ray (1 = single bounce).
     pub bounce_count: u32,
-    /// How many times coarser than the lightmap the **CPU** terrain bake
-    /// samples ambient occlusion and indirect bounce, bilinearly
-    /// interpolating between samples. 1 disables the optimisation.
+    /// How many times coarser than the atlas the **object** bake samples
+    /// ambient occlusion and indirect bounce (a per-cell lattice, see
+    /// `objects::CellLattice`), interpolating between samples. 1 disables
+    /// the optimisation. (Terrain no longer uses this: since lightmaps v16 its
+    /// indirect map is stored at a quarter resolution and baked on that grid.)
     ///
     /// Those two terms are ~95% of the CPU bake's ray cost and vary over
     /// metres (AO integrates a 20 m hemisphere, bounce an 80 m one), while
@@ -177,8 +182,6 @@ pub struct BakeConfig {
     /// The sun and local-light shadows are unaffected and stay per-texel:
     /// they are the sharp terms the toon bands key off.
     ///
-    /// Only the CPU path honours this, so native GPU bakes and CPU bakes of
-    /// the same world differ very slightly in AO. Set to 1 for parity.
     pub cpu_lowfreq_downsample: u32,
     /// Box blur radius applied to the finished lightmap (in texels) before saving.
     /// Eliminates per-texel Monte Carlo variance so the toon quantizer sees smooth
@@ -317,6 +320,15 @@ impl BakeRegion {
 #[derive(Message)]
 pub struct BakeMessage;
 
+/// Sent to run the sun-arc diagnostic on the bake region
+/// ([`sun_arc_analysis`]). Bakes nothing and writes no world files.
+#[derive(Message)]
+pub struct AnalyseSunArc;
+
+/// The sun-arc analysis running on the task pool, if any.
+#[derive(Resource, Default)]
+struct SunArcAnalysisTask(Option<Task<sun_arc_analysis::AnalysisReport>>);
+
 type OccluderMeshItem = (
     Entity,
     &'static Mesh3d,
@@ -396,12 +408,20 @@ impl Plugin for BakingPlugin {
         app.init_resource::<ObjectBakeTask>();
         app.init_resource::<ProbeBakeTask>();
         app.add_message::<BakeMessage>();
+        app.add_message::<AnalyseSunArc>();
+        app.init_resource::<SunArcAnalysisTask>();
 
         app.init_resource::<GpuBakeTrigger>();
         gpu::add_gpu_baking_to_app(app);
 
         use crate::game::world::WorldSet;
         app.add_systems(Update, run_bake.in_set(WorldSet::InGame));
+        app.add_systems(
+            Update,
+            (run_sun_arc_analysis, finish_sun_arc_analysis)
+                .chain()
+                .in_set(WorldSet::InGame),
+        );
 
         // Picks up whatever `run_bake` handed to the task pool. Unconditional
         // — the object bake is the CPU path on every platform.
@@ -514,19 +534,8 @@ fn run_bake(
         .iter()
         .map(|l| l.range)
         .fold(config.ao_radius * 4.0, f32::max);
-    let occluder_bounds = region
-        .world_bounds_xz()
-        .map(|(min, max)| (min - Vec2::splat(reach), max + Vec2::splat(reach)));
-    let triangles = collect_occluder_triangles(
-        &scene.occluder_meshes,
-        &scene.parents,
-        &scene.scenery,
-        &meshes,
-        &toon_materials,
-        occluder_bounds,
-    );
-    let triangle_count = triangles.len();
-    let bvh = Arc::new(TriangleBvh::build(triangles));
+    let (bvh, triangle_count) = occluder_bvh(&region, reach, &scene, &meshes, &toon_materials);
+    let bvh = Arc::new(bvh);
 
     match config.bake_radius {
         Some(r) => info!(
@@ -664,6 +673,118 @@ fn run_bake(
     info!("Object bake dispatched: {job_count} sub-mesh(es) on the task pool");
 }
 
+/// The static occluders a ray starting inside `region` can reach within
+/// `reach`, as one BVH, and how many triangles went in.
+fn occluder_bvh(
+    region: &BakeRegion,
+    reach: f32,
+    scene: &BakeSceneQueries,
+    meshes: &Assets<Mesh>,
+    toon_materials: &Assets<ToonMaterial>,
+) -> (TriangleBvh, usize) {
+    let occluder_bounds = region
+        .world_bounds_xz()
+        .map(|(min, max)| (min - Vec2::splat(reach), max + Vec2::splat(reach)));
+    let triangles = collect_occluder_triangles(
+        &scene.occluder_meshes,
+        &scene.parents,
+        &scene.scenery,
+        meshes,
+        toon_materials,
+        occluder_bounds,
+    );
+    let count = triangles.len();
+    (TriangleBvh::build(triangles), count)
+}
+
+/// Start the sun-arc diagnostic on the bake region: the same heightmap
+/// cache, occluder BVH and shadow ray as a bake, swept densely along the
+/// world's arc on the task pool (`sun_arc_analysis`).
+#[allow(clippy::too_many_arguments)]
+fn run_sun_arc_analysis(
+    mut requests: MessageReader<AnalyseSunArc>,
+    mut task: ResMut<SunArcAnalysisTask>,
+    config: Res<BakeConfig>,
+    focus: Res<WorldFocus>,
+    heightmap: Option<Res<HeightmapData>>,
+    terrain_world: Option<Res<TerrainWorld>>,
+    meshes: Res<Assets<Mesh>>,
+    toon_materials: Res<Assets<ToonMaterial>>,
+    scene: BakeSceneQueries,
+) {
+    if requests.read().count() == 0 {
+        return;
+    }
+    if task.0.is_some() {
+        warn!("Sun arc analysis already running");
+        return;
+    }
+    let (Some(heightmap), Some(terrain_world)) = (heightmap, terrain_world) else {
+        warn!("Sun arc analysis skipped: world not loaded");
+        return;
+    };
+    let region = BakeRegion::around(focus.0, config.bake_radius);
+    // "Everything loaded" has no fixed bounds: take the loaded chunks'.
+    let bounds = region.world_bounds_xz().or_else(|| {
+        let chunks = scene
+            .terrain_chunks
+            .iter()
+            .map(|(c, _)| IVec2::new(c.chunk_x, c.chunk_y));
+        let (min, max) = chunks.fold(None, |acc: Option<(IVec2, IVec2)>, c| {
+            Some(acc.map_or((c, c), |(lo, hi)| (lo.min(c), hi.max(c))))
+        })?;
+        Some((
+            min.as_vec2() * CHUNK_WORLD_SIZE,
+            (max + IVec2::ONE).as_vec2() * CHUNK_WORLD_SIZE,
+        ))
+    });
+    let Some(bounds) = bounds else {
+        warn!("Sun arc analysis skipped: no terrain loaded");
+        return;
+    };
+
+    let reach = config.ao_radius * 4.0;
+    let (bvh, triangle_count) = occluder_bvh(&region, reach, &scene, &meshes, &toon_materials);
+    let cache = raycast::BakeHeightCache::extract(
+        &heightmap,
+        bounds.0.x - reach,
+        bounds.0.y - reach,
+        bounds.1.x + reach,
+        bounds.1.y + reach,
+    );
+    let input = sun_arc_analysis::AnalysisInput {
+        env: terrain_world.metadata.environment.clone(),
+        config: config.clone(),
+        cache,
+        bvh: Arc::new(bvh),
+        bounds,
+        analysis: sun_arc_analysis::AnalysisConfig::default(),
+    };
+    info!(
+        "Sun arc analysis started: {triangle_count} occluder triangles, reference {} samples per point",
+        input.analysis.reference
+    );
+    task.0 = Some(AsyncComputeTaskPool::get().spawn(async move { sun_arc_analysis::run(&input) }));
+}
+
+/// Report a finished sun-arc analysis: log it, and write the report and the
+/// preview image next to the F9 snapshots (natively).
+fn finish_sun_arc_analysis(mut task: ResMut<SunArcAnalysisTask>) {
+    let Some(running) = task.0.as_mut() else {
+        return;
+    };
+    let Some(report) = check_ready(running) else {
+        return;
+    };
+    task.0 = None;
+    info!("{}", report.markdown);
+    #[cfg(not(target_arch = "wasm32"))]
+    match sun_arc_analysis::write_files(&report) {
+        Ok((md, exr)) => info!("Sun arc analysis written to {md} and {exr}"),
+        Err(e) => error!("Sun arc analysis: could not write its files: {e}"),
+    }
+}
+
 /// Hand finished object lightmaps back to their materials.
 ///
 /// Separate from `run_bake` because the bake runs off-thread: the task owns
@@ -687,7 +808,7 @@ fn apply_object_bake(
         // A material can be gone if the object was deleted mid-bake. The EXR
         // is already on disk, so the next load picks it up regardless.
         if let Some(mut mat) = toon_materials.get_mut(result.material.id()) {
-            mat.lightmap = images.add(result.image);
+            result.images.add(&mut images).apply_to_toon(&mut mat);
         }
     }
     info!("Object bake complete: {count} sub-mesh lightmap(s) applied");
@@ -739,6 +860,7 @@ fn dispatch_gpu_terrain_bake(
     scene: BakeSceneQueries,
     mut gpu_processed: ResMut<gpu::GpuBakeProcessed>,
     mut gpu_queue: ResMut<gpu::GpuBakeQueue>,
+    mut gpu_assembly: ResMut<gpu::GpuBakeAssembly>,
 ) {
     let Some((lighting, region, bvh)) = gpu_trigger.0.take() else {
         return;
@@ -762,6 +884,7 @@ fn dispatch_gpu_terrain_bake(
                 &scene.terrain_chunks,
                 &mut gpu_processed,
                 &mut gpu_queue,
+                &mut gpu_assembly,
                 &lighting,
                 &bvh,
                 paint,

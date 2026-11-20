@@ -66,6 +66,9 @@ impl Plugin for GfxPlugin {
         app.insert_resource(DefaultToonLightmap(handle));
         app.insert_resource(probes);
         app.init_resource::<ToonLook>();
+        // Driven by the editor's slider and by gameplay code, never by the
+        // engine itself (`engine_api::sun_arc`).
+        app.init_resource::<engine_api::TimeOfDay>();
         app.add_systems(Update, update_toon_look.in_set(GfxSet::InGame));
 
         app.add_systems(Update, update_crosshair_display.in_set(GfxSet::InGame));

@@ -187,13 +187,13 @@ fn apply_lightmap_sources(
         let Some(src) = sources.get(k).and_then(Option::as_ref) else {
             continue;
         };
-        let Some(image) = try_load_lightmap_image(src, ctx.images) else {
+        let Some(maps) = try_load_lightmap_image(src, ctx.images) else {
             continue;
         };
         // The same unwrap the bake used — the UVs must match the texels.
         ctx.uv_cache.ensure(ctx.meshes, entry.mesh.id());
         if let Some(mut mat) = ctx.materials.get_mut(mat_handle.id()) {
-            mat.lightmap = image;
+            maps.apply_to_toon(&mut mat);
         }
         applied += 1;
     }

@@ -373,7 +373,9 @@ fn fill_region(
                     .unwrap_or(fallback_bits);
                 let at = (col + (y - cells.min.y) as usize * nx) * TEXEL_BYTES;
                 for (k, buf) in data.iter_mut().enumerate() {
-                    let alpha = if k == 0 { bits[12] } else { 0 };
+                    // Alphas carry the sun's interval and the day shares
+                    // (`ProbeSh::to_f16`), one per texture.
+                    let alpha = bits[12 + k];
                     for (i, v) in [bits[k * 3], bits[k * 3 + 1], bits[k * 3 + 2], alpha]
                         .into_iter()
                         .enumerate()
@@ -395,7 +397,10 @@ pub fn fallback_probe(terrain_world: Option<&TerrainWorld>) -> ProbeSh {
         .unwrap_or(Vec3::splat(0.25));
     ProbeSh {
         c: [ambient, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO],
-        sun_vis: 1.0,
+        // Sunlit all day; all of it is sky, so it dims with the sky.
+        sun: Vec2::new(0.0, 1.0),
+        day_share: 1.0,
+        sun_share: 0.0,
     }
 }
 
@@ -528,7 +533,7 @@ mod tests {
         let (z0, nz) = chunk_cell_range(chunk.1);
         let probe = ProbeSh {
             c: [Vec3::splat(value), Vec3::X * value, Vec3::ZERO, Vec3::ZERO],
-            sun_vis: 0.0,
+            ..Default::default()
         };
         let mut data = Vec::with_capacity((nx * ny * nz) as usize * PROBE_CHANNELS);
         for _ in 0..nx * ny * nz {
@@ -590,7 +595,9 @@ mod tests {
                 |k: usize| Vec3::new(get(&self.0[k], 0), get(&self.0[k], 1), get(&self.0[k], 2));
             ProbeSh {
                 c: [rgb(0), rgb(1), rgb(2), rgb(3)],
-                sun_vis: get(&self.0[0], 3),
+                sun: Vec2::new(get(&self.0[0], 3), get(&self.0[1], 3)),
+                day_share: get(&self.0[2], 3),
+                sun_share: get(&self.0[3], 3),
             }
         }
     }
@@ -738,7 +745,8 @@ mod tests {
         store.insert(grid_with((0, 0), 0.8, 0, 3));
         let fallback = ProbeSh {
             c: [Vec3::splat(0.2), Vec3::ZERO, Vec3::ZERO, Vec3::ZERO],
-            sun_vis: 1.0,
+            sun: Vec2::new(0.0, 1.0),
+            ..Default::default()
         };
         let mut volume = ProbeVolume::default();
         let mut mirror = Mirror::new();
@@ -749,14 +757,14 @@ mod tests {
         let inside = mirror.read(IVec3::new(5, 1, 5));
         assert!((inside.c[0].x - 0.8).abs() < 1e-3, "{inside:?}");
         assert!((inside.c[1].x - 0.8).abs() < 1e-3);
-        assert_eq!(inside.sun_vis, 0.0);
+        assert_eq!(inside.sun_vis(), 0.0);
         // Above the grid: clamped to its top row, not the fallback.
         let above = mirror.read(IVec3::new(5, 40, 5));
         assert!((above.c[0].x - 0.8).abs() < 1e-3, "{above:?}");
         // A column in a chunk with no grid: the fallback.
         let elsewhere = mirror.read(IVec3::new(-2, 1, -2));
         assert!((elsewhere.c[0].x - 0.2).abs() < 1e-3, "{elsewhere:?}");
-        assert_eq!(elsewhere.sun_vis, 1.0);
+        assert_eq!(elsewhere.sun_vis(), 1.0);
     }
 
     /// Moving the window step by step must leave the textures identical to

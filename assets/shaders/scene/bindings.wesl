@@ -50,6 +50,47 @@ struct SceneUniform {
     curve: vec4<f32>,
     // xyz: probe volume texel dims; w: probe cell size in metres.
     probe: vec4<f32>,
+    // The time of day: (t, daylight(t), sky_light(t), unused).
+    day: vec4<f32>,
+    // Authored ambient radiance (xyz), before day.z.
+    ambient: vec4<f32>,
+    // bounce_key_weights(t) (xyz): the sun bounce's key-time blend.
+    bounce_keys: vec4<f32>,
+}
+
+// Sun visibility at day fraction `t` from one stored (on, off) interval,
+// antialiased over `w` (time units; a fwidth of the interval across the
+// screen). An empty slot (on >= off) is never lit. Shared by the lightmap
+// and probe paths.
+fn scene_sun_window(t: f32, iv: vec2<f32>, w: vec2<f32>) -> f32 {
+    let ww = max(w, vec2<f32>(1e-5));
+    let lit = saturate((t - iv.x) / ww.x + 0.5) * saturate((iv.y - t) / ww.y + 0.5);
+    return select(0.0, lit, iv.y > iv.x);
+}
+
+// The baked radiance of a lightmapped surface at the scene's time of day,
+// from its three maps (`baking::baked::resolve` is the CPU mirror):
+// placed lights + their bounce + ambient·sky·ao + sky bounce + the sun's
+// bounce blended across the key times + the sun itself through the sun map.
+// `lights` = radiance map rgb; `i0..i2` = the indirect map's layers;
+// `vis` = sun visibility at the scene's time; `n` = the shading normal.
+fn scene_baked_radiance(
+    lights: vec3<f32>,
+    i0: vec4<f32>,
+    i1: vec4<f32>,
+    i2: vec4<f32>,
+    vis: f32,
+    n: vec3<f32>,
+) -> vec3<f32> {
+    let r0 = i1.a;
+    let r2 = i2.a;
+    let keyed = dot(scene.bounce_keys.xyz, vec3<f32>(r0, 3.0 - r0 - r2, r2));
+    return lights
+        + i0.rgb
+        + scene.ambient.rgb * (scene.day.z * i0.a)
+        + i1.rgb * scene.day.z
+        + i2.rgb * (scene.day.y * keyed)
+        + scene.sun_rgb.rgb * (vis * max(dot(n, scene.sun_dir.xyz), 0.0));
 }
 
 @group(0) @binding(0) var<uniform> view: View;
