@@ -1,7 +1,7 @@
 // GPU compute shader for terrain lightmap baking.
 //
 // Each invocation corresponds to one texel of one of a chunk's three maps
-// (`baking/baked.rs`, docs/SUN_ARC_PLAN.md), picked by `u.pass_mode`:
+// (`baking/baked.rs`, docs/archive/SUN_ARC_PLAN.md), picked by `u.pass_mode`:
 //   0 – radiance: the direct light of every placed light;
 //   1 – sun map: the sun swept along the day's arc, as two lit intervals;
 //   2 – indirect: AO and the bounce split into lights / sky / sun at the

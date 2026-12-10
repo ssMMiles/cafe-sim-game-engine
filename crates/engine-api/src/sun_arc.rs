@@ -1,5 +1,5 @@
 //! The sun's path across the sky, and the time of day that picks a point on
-//! it (`docs/SUN_ARC_PLAN.md`).
+//! it (`docs/archive/SUN_ARC_PLAN.md`).
 //!
 //! A world's arc is defined by its **noon sun**: the sun direction authored in
 //! the environment, which is also the direction lightmaps are baked under. The
@@ -19,7 +19,7 @@ use bevy::prelude::*;
 pub const NOON: f32 = 0.5;
 
 /// The times of day the bake evaluates the sun's *indirect* light at
-/// (`docs/SUN_ARC_PLAN.md` §7). Bounce varies over metres and minutes, so
+/// (`docs/archive/SUN_ARC_PLAN.md` §7). Bounce varies over metres and minutes, so
 /// three keys blended linearly are indistinguishable from more; direct sun
 /// is swept densely instead (the sun map).
 pub const BOUNCE_KEY_TIMES: [f32; 3] = [0.25, NOON, 0.75];

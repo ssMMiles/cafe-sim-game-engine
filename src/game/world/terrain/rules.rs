@@ -1,5 +1,5 @@
 //! Paint rules: which layer the ground *should* be, from height, slope and
-//! noise (`docs/TERRAIN_PAINTING_PLAN.md` §4.5, Phase 3).
+//! noise (`docs/archive/TERRAIN_PAINTING_PLAN.md` §4.5, Phase 3).
 //!
 //! A world has an ordered stack of [`PaintRule`]s. Evaluated at a tile, each
 //! rule yields a strength 0..1 (the product of its band weights); the rules

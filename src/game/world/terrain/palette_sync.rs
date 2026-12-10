@@ -1,5 +1,5 @@
 //! Keeps the GPU side of the terrain palette in step with the world's
-//! `TerrainPalette` (`docs/TERRAIN_PAINTING_PLAN.md` §4.1).
+//! `TerrainPalette` (`docs/archive/TERRAIN_PAINTING_PLAN.md` §4.1).
 //!
 //! Two things derive from the palette: the `2d_array` of layer patterns
 //! every chunk material binds, and the per-layer uniform (tint, tiling, …).

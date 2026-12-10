@@ -51,7 +51,7 @@ impl Plugin for TerrainPlugin {
     fn build(&self, app: &mut App) {
         // No `MaterialPlugin::<TerrainMaterial>`: terrain draws through our
         // own scene pass, whose `SceneMaterialPlugin` registers the asset type
-        // (`gfx::scene_pass`, docs/SCENE_PASS_PLAN.md).
+        // (`gfx::scene_pass`, docs/archive/SCENE_PASS_PLAN.md).
 
         app.init_resource::<TerrainLodState>();
         app.init_resource::<TerrainLodSettings>();

@@ -1,4 +1,4 @@
-//! Diagnostic for the sun-arc bake (`docs/SUN_ARC_PLAN.md` §11): **how many
+//! Diagnostic for the sun-arc bake (`docs/archive/SUN_ARC_PLAN.md` §11): **how many
 //! lit intervals ("transition slots") a world actually needs**, and how close
 //! a given sweep sample count and slot count come to a dense reference.
 //!
@@ -453,7 +453,7 @@ fn format_report(
          long shadows near sunrise and sunset are cut there in the reference too.\n\n\
          Error = share of a point's direct-sun energy over the day the candidate gets \
          wrong (times facing away from the sun don't count). See \
-         `docs/SUN_ARC_PLAN.md` §11.",
+         `docs/archive/SUN_ARC_PLAN.md` §11.",
         crate::game::gfx::system_timing::BUILD_COMMIT,
         arc.noon_azimuth,
         arc.noon_elevation,

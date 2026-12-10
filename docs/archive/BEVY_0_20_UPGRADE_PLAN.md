@@ -275,7 +275,7 @@ Blast radius is small and contained: the five call sites in
 `src/editor/ui/mod.rs` listed above. The per-panel functions already take
 `(ui: &mut Ui, &mut Panels)` and are untouched, as is the `TabViewer` impl in
 `viewport.rs`. This does **not** change `ViewportInput`, pointer authority, or
-the one-frame-latency contract described in `docs/EDITOR_UI_DESIGN.md`.
+the one-frame-latency contract described in `docs/archive/EDITOR_UI_DESIGN.md`.
 
 ---
 

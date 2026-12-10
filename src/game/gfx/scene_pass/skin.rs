@@ -1,5 +1,5 @@
 //! Joint matrices for skinned meshes — the one thing the scene pass borrowed
-//! from bevy_pbr until Phase 5 (`docs/SCENE_PASS_PLAN.md`), and now its own.
+//! from bevy_pbr until Phase 5 (`docs/archive/SCENE_PASS_PLAN.md`), and now its own.
 //!
 //! Every frame, for every visible `SkinnedMesh`: one `joint_world ×
 //! inverse_bindpose` matrix per joint, appended to a storage buffer that is

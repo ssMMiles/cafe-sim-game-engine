@@ -26,7 +26,7 @@
 //! streaming unload (`History::pinned`); a change whose target still cannot be
 //! resolved skips its whole transaction with a status-bar notice.
 //!
-//! See `docs/UNDO_REDO_PLAN.md`.
+//! See `docs/archive/UNDO_REDO_PLAN.md`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -118,7 +118,7 @@ pub enum Change {
     /// One brush stroke: only the tiles it touched, as `(tx, ty, before, after)`.
     Terrain { tiles: Vec<(i32, i32, f32, f32)> },
     /// One paint stroke or fill: each touched chunk's grid before and after,
-    /// run-length coded (`docs/TERRAIN_PAINTING_PLAN.md`).
+    /// run-length coded (`docs/archive/TERRAIN_PAINTING_PLAN.md`).
     Paint { chunks: Vec<PaintChunkChange> },
     /// A prefab definition was rewritten ("Apply to prefab"). Applying swaps
     /// the library + file and re-expands every loaded instance.

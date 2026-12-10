@@ -6,7 +6,7 @@
 //! around it and a menu bar on top. The camera is flown with a right-button
 //! drag (`camera`), tools pick with a ray through the cursor (`picking`), the
 //! current [`tool::EditorTool`] decides what a click does, and every change to
-//! level data funnels through `edits`. See `docs/EDITOR_UI_DESIGN.md`.
+//! level data funnels through `edits`. See `docs/archive/EDITOR_UI_DESIGN.md`.
 //!
 //! Default mode is [`EditorMode::Editor`]. While in [`EditorMode::Gameplay`]
 //! everything in this plugin is suspended, the render texture is presented
@@ -311,7 +311,7 @@ impl Plugin for EditorPlugin {
 
         // ── Paint tool ───────────────────────────────────────────────────────
         // Shares the brush machinery (hit, disc, `[`/`]`) with Terrain
-        // (docs/TERRAIN_PAINTING_PLAN.md §4.4).
+        // (docs/archive/TERRAIN_PAINTING_PLAN.md §4.4).
         app.init_resource::<paint_tool::PaintToolState>();
         app.add_systems(
             Update,

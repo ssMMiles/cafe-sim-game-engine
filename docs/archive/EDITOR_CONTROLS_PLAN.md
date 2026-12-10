@@ -327,7 +327,7 @@ Extend the existing harness:
 ### 3f. Docs
 
 Update `CLAUDE.md` (the "Dynamic Plugins & Scripts" section and the ABI version
-note) and `docs/LEVEL_SAVE_DESIGN.md` where it describes the plugin lifecycle.
+note) and `docs/archive/LEVEL_SAVE_DESIGN.md` where it describes the plugin lifecycle.
 
 ---
 

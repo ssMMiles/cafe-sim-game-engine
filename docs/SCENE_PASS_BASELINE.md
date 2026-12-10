@@ -1,7 +1,7 @@
 # Scene pass — measurements
 
 The before-photo (and later the after-photos) for
-`docs/SCENE_PASS_PLAN.md`. Kept here rather than in `memory.md`: these are
+`docs/archive/SCENE_PASS_PLAN.md`. Kept here rather than in `docs/archive/memory.md`: these are
 tables that get re-taken at every phase, and they would swamp it.
 
 ---

@@ -2,7 +2,7 @@
 //
 // All lighting is baked (see toon_lighting.wesl for the model); this shader
 // only decides the *base colour*: which painted layers are under this pixel
-// and what their textures × tints make of it (docs/TERRAIN_PAINTING_PLAN.md).
+// and what their textures × tints make of it (docs/archive/TERRAIN_PAINTING_PLAN.md).
 //
 // Painting is a material-ID map. Every tile of the chunk's `paint_map` holds
 // a base layer, an overlay layer and a blend amount (R, G, B as bytes); the

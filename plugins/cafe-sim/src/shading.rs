@@ -5,7 +5,7 @@
 //! on the floor under it. It is lit instead from the engine's irradiance
 //! probe volume at its own position, through the same toon shading the
 //! level uses, so a customer under a placed lamp looks lit by it and a
-//! table matches the room around it. (`docs/PLUGIN_LIGHTING_PLAN.md`.)
+//! table matches the room around it. (`docs/archive/PLUGIN_LIGHTING_PLAN.md`.)
 //!
 //! - glTF pieces go through the host's conversion: `(ConvertToToon,
 //!   DynamicLit)` on the scene root, see [`crate::placement::spawn_piece`].

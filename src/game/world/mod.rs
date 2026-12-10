@@ -44,7 +44,7 @@ impl Plugin for WorldPlugin {
     fn build(&self, app: &mut App) {
         // No `MaterialPlugin::<SkyDomeMaterial>`: the dome draws through our
         // own scene pass, whose `SceneMaterialPlugin` registers the asset type
-        // (`gfx::scene_pass`, docs/SCENE_PASS_PLAN.md Phase 4).
+        // (`gfx::scene_pass`, docs/archive/SCENE_PASS_PLAN.md Phase 4).
         app.add_systems(
             Update,
             (sync_sky_dome, sync_sky_colors).in_set(WorldSet::InGame),
@@ -119,7 +119,7 @@ pub struct SunDebugMarker;
 /// Conversion from lightmap units to the physical units Bevy's PBR path wants.
 ///
 /// All lighting is baked: no surface in the game reads a bevy light, and
-/// since 2026-11-08 bevy_pbr isn't even in the app (`docs/SCENE_PASS_PLAN.md`
+/// since 2026-11-08 bevy_pbr isn't even in the app (`docs/archive/SCENE_PASS_PLAN.md`
 /// Phase 5). The sun exists as a `Transform` on [`baking::BakedSun`] — the
 /// bake reads its direction — plus the debug cone below; the ambient lives
 /// in `EnvironmentData` and reaches the shaders through the scene uniform.

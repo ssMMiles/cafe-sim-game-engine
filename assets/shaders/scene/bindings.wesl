@@ -1,5 +1,5 @@
 // Bind group 0 of the scene pass: everything a draw needs that isn't the
-// material. Filled by `src/game/gfx/scene_pass` — see docs/SCENE_PASS_PLAN.md.
+// material. Filled by `src/game/gfx/scene_pass` — see docs/archive/SCENE_PASS_PLAN.md.
 //
 // Binding 0 is bevy's own per-view uniform buffer (`ViewUniforms`), bound with
 // a dynamic offset. We reuse bevy_render's buffer and its `View` struct rather

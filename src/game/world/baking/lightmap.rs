@@ -4,7 +4,7 @@
 //! where `1.0` means "this surface shows its full base colour". Since v16 a
 //! bake is three maps per surface, which the toon shaders combine with the
 //! time of day at runtime ([`super::baked`] has the layout and the equation,
-//! `docs/SUN_ARC_PLAN.md` the design): the placed lights' direct light, the
+//! `docs/archive/SUN_ARC_PLAN.md` the design): the placed lights' direct light, the
 //! **sun map** (when each texel is lit along the day's arc) and the indirect
 //! terms split by what lit them. This module holds what every map shares: the
 //! lighting model ([`BakeLighting`]), the `f32` texel buffer the bakers work
@@ -366,7 +366,7 @@ pub struct BakeLighting {
     /// Every placed point/spot light in the world — including ones outside
     /// the bake region, since a light just outside it still shines in.
     pub lights: Vec<BakedLight>,
-    /// The sun's path through the day (`docs/SUN_ARC_PLAN.md`). `sun_dir` is
+    /// The sun's path through the day (`docs/archive/SUN_ARC_PLAN.md`). `sun_dir` is
     /// its noon; the sun map is swept along it and the sun's bounce is
     /// evaluated at its `BOUNCE_KEY_TIMES`.
     pub arc: engine_api::SunArc,
@@ -407,7 +407,7 @@ impl BakeLighting {
 
     /// Radiance a surface sends back when somebody else's ray lands on it:
     /// what it receives, times its albedo — split by source, because each
-    /// scales differently with the time of day (`docs/SUN_ARC_PLAN.md` §7).
+    /// scales differently with the time of day (`docs/archive/SUN_ARC_PLAN.md` §7).
     ///
     /// **The one definition of re-emission**, shared by the lightmap bounce
     /// (`raycast::compute_indirect_split`), the probe environment gather

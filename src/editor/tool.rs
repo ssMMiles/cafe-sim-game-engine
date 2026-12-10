@@ -26,7 +26,7 @@ pub enum EditorTool {
     /// Sculpt the heightmap (LMB raise, Ctrl+LMB lower).
     Terrain,
     /// Paint ground materials from the world's palette
-    /// (`docs/TERRAIN_PAINTING_PLAN.md`). Phase 0: palette editing and the
+    /// (`docs/archive/TERRAIN_PAINTING_PLAN.md`). Phase 0: palette editing and the
     /// brush disc; strokes land in Phase 1.
     Paint,
 }

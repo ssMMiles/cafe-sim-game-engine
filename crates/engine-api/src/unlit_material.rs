@@ -7,7 +7,7 @@
 //! `AlphaMode::Blend`, the last meshes drawn by bevy_pbr. That kept the whole
 //! of `PbrPlugin` — clustered lighting, GPU mesh preprocessing, its binned
 //! phases — running every frame for four or five translucent discs and ghosts
-//! (`docs/SCENE_PASS_PLAN.md`, Phase 5). This is the replacement: our scene
+//! (`docs/archive/SCENE_PASS_PLAN.md`, Phase 5). This is the replacement: our scene
 //! pass draws it in `SceneLayer::Transparent` — alpha-blended, depth-tested
 //! but not depth-writing, no prepass variant (so outlines and fog ignore it,
 //! as they did), after the opaque layer and the sky, back to front.

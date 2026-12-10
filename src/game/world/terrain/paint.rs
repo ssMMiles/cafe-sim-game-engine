@@ -1,6 +1,6 @@
 //! Terrain painting data: which ground material shows where.
 //!
-//! `docs/TERRAIN_PAINTING_PLAN.md`. The model is a **material-ID map**, not a
+//! `docs/archive/TERRAIN_PAINTING_PLAN.md`. The model is a **material-ID map**, not a
 //! weight per layer: every heightmap tile carries one [`PaintSample`] — a
 //! *base* layer, an *overlay* layer, how far the overlay has been blended in,
 //! and a few flag bits — so the shader's cost is constant whatever the

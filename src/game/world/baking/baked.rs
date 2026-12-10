@@ -1,5 +1,5 @@
 //! What a sun-arc bake produces for one surface (lightmaps v16,
-//! `docs/SUN_ARC_PLAN.md` §8): three maps that the toon shaders combine with
+//! `docs/archive/SUN_ARC_PLAN.md` §8): three maps that the toon shaders combine with
 //! the time of day at runtime.
 //!
 //! | map | layers | terrain res | object res | contents |

@@ -1,4 +1,4 @@
-//! Our own geometry passes for the 3D view — see `docs/SCENE_PASS_PLAN.md`.
+//! Our own geometry passes for the 3D view — see `docs/archive/SCENE_PASS_PLAN.md`.
 //!
 //! Both of our materials — `TerrainMaterial` (Phase 1) and `ToonMaterial`
 //! (Phase 3) — draw through here, not through bevy_pbr's `MaterialPlugin`.
@@ -231,7 +231,7 @@ pub struct SceneUniform {
     /// shader and the bake agree on the lattice.
     pub probe: Vec4,
     /// The time of day: `(t, daylight(t), sky_light(t), unused)`
-    /// (`docs/SUN_ARC_PLAN.md`).
+    /// (`docs/archive/SUN_ARC_PLAN.md`).
     pub day: Vec4,
     /// Authored ambient radiance in xyz (the baked AO term's colour, before
     /// `day.z`).
