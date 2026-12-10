@@ -22,7 +22,7 @@
 //! root with its data intact (no members); the status bar flags it, and it
 //! heals when the prefab reappears. Nested prefabs are refused for now.
 //!
-//! See `docs/PREFABS_PLAN.md`.
+//! See `docs/archive/PREFABS_PLAN.md`.
 
 use std::collections::HashMap;
 

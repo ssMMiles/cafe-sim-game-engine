@@ -10,7 +10,7 @@
 //! names a group's id, there is no ECS parenting, and members keep world
 //! transforms. [`descendants`] walks that id tree over the loaded entities.
 //!
-//! Single selection only, by design (see `docs/EDITOR_UI_DESIGN.md` §2).
+//! Single selection only, by design (see `docs/archive/EDITOR_UI_DESIGN.md` §2).
 
 use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;

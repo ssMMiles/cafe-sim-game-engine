@@ -22,7 +22,7 @@ slot, lightmap and probe textures through binding arrays), matching
 `pbr_fragment.wesl`. Not done; revisit if a native profile shows the
 per-sub-mesh draws of *level* objects as a cost.
 
-Background: `docs/DYNAMIC_LIGHTING_PLAN.md` §8 (the probe volume as built),
+Background: `docs/archive/DYNAMIC_LIGHTING_PLAN.md` §8 (the probe volume as built),
 `docs/LIGHTING.md` (the baked system), `docs/PLUGIN_LEVEL_ENTITY_CONTRACT.md`
 (what a plugin may do to a level entity).
 
@@ -149,7 +149,7 @@ the floor's baked lightmap knows nothing about it. Options:
 Recommend **A now, B as a one-line experiment** (the host already supports
 it). D is where "properly lit" ultimately leads if the toon look makes the
 missing grounding obvious; it needs the GPU object bake
-(`docs/GPU_OBJECT_BAKE_PLAN.md`) first.
+(`docs/archive/GPU_OBJECT_BAKE_PLAN.md`) first.
 
 ### 3.5 Probes inside the shell
 

@@ -1,4 +1,4 @@
-//! The sun sweep (`docs/SUN_ARC_PLAN.md` §4): when along the day's arc a
+//! The sun sweep (`docs/archive/SUN_ARC_PLAN.md` §4): when along the day's arc a
 //! point can see the sun, as at most a few `(on, off)` day-fraction
 //! intervals. Shared by the terrain, object and probe bakers, and — its pure
 //! half — by the `sun_arc_analysis` diagnostic that chose its constants.

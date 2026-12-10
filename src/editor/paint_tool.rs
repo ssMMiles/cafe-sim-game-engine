@@ -1,5 +1,5 @@
 //! Paint tool: paint the world's palette layers onto the terrain
-//! (`docs/TERRAIN_PAINTING_PLAN.md` §4.4, Phase 1).
+//! (`docs/archive/TERRAIN_PAINTING_PLAN.md` §4.4, Phase 1).
 //!
 //! The brush machinery — the hit under the cursor, the disc, `[`/`]`,
 //! radius and falloff — is shared with the Terrain tool (`terrain_edit`);

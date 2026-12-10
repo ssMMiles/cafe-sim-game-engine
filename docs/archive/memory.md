@@ -36,7 +36,7 @@ Added a visual preview system that shows where objects will be placed in edit mo
 - **Integration**: Preview position is used by `handle_edit_mode_click` for precise placement alignment
 ## Level Save System — approved design, October 2026
 
-Design doc: `docs/LEVEL_SAVE_DESIGN.md` (approved 2026-10-21; Phases 0–2 implemented, Phase 3 — cafe-sim migration — outstanding).
+Design doc: `docs/archive/LEVEL_SAVE_DESIGN.md` (approved 2026-10-21; Phases 0–2 implemented, Phase 3 — cafe-sim migration — outstanding).
 
 Locked decisions, do not reopen:
 - Plugin script components go **directly on the placed entity**; the host records the `ComponentId`s a factory inserted (archetype diff) and strips them on plugin unload/reload.
@@ -58,7 +58,7 @@ Implementation order: Phase 0 formats (v2 → v3 with legacy parsers) → Phase 
 
 Caveat: the v2→v3 readers are validated by synthetic round-trip tests only; this worktree has no `worlds/` data (it's gitignored). Loading the real `cafe` / `default` worlds is still the live check.
 
-Note: `docs/` was removed from `.gitignore` so `docs/LEVEL_SAVE_DESIGN.md` is tracked.
+Note: `docs/` was removed from `.gitignore` so `docs/archive/LEVEL_SAVE_DESIGN.md` is tracked.
 
 ### Phase 1 status (registry + hydration) — complete
 
@@ -184,7 +184,7 @@ The split is deliberately the same shape the GPU path needs: `TexelGeom` is the
 g-buffer it would upload, since the CPU object loop and the compute shader's
 `main()` differ *only* in how a texel derives its world position and normal —
 everything after that is the same already-written WGSL. See
-`docs/GPU_OBJECT_BAKE_PLAN.md`.
+`docs/archive/GPU_OBJECT_BAKE_PLAN.md`.
 
 Two things to remember if stage 2 happens: objects pass the **same origin twice**
 to `cast_shadow_ray` (terrain lifts its DDA origin 0.5 up so the coarse march
@@ -247,7 +247,7 @@ glue stays mapped — but a leak, and the level stays visibly mutated.
 
 - **Archetype-diff sharing**: if two bindings' factories insert the same component, only the first records it; detaching the first strips it from under the second. A factory that *replaces* a pre-existing component records nothing.
 - **No tracked-insert API** for plugin systems that must write to a level entity (rule 4 of the ownership contract), and **no detector** for violations. Deferred until a second real case appears; `dress_cafe_shell` was the only one and it's gone.
-- **Object bake still runs inline in `Update`**, so Shift+B stalls the frame no matter how fast shading gets. Only the GPU path (async readback) fixes that — see `docs/GPU_OBJECT_BAKE_PLAN.md` stage 2, not started.
+- **Object bake still runs inline in `Update`**, so Shift+B stalls the frame no matter how fast shading gets. Only the GPU path (async readback) fixes that — see `docs/archive/GPU_OBJECT_BAKE_PLAN.md` stage 2, not started.
 - **Uniform atlas cells waste a cuboid's budget**: a wall is 12 triangles, two of them big faces and ten slivers down its thickness, yet every cell is sized for the biggest. The cafe's front wall lands at ~2.7 texels/m where its floor gets 7.0. Fixing it properly means area-proportional cells (rectangle packing), not a uniform grid.
 - **`PlacedPicker` picks through occluders** (`editor/object_placement.rs`): non-placed ray hits (terrain, walls) are skipped instead of terminating the ray — Delete/attach can act on hidden entities. Ray should stop at first hit of any kind.
 - **Stale armed stamp**: `PlacementConfig.stamp_script` is never cleared on plugin unload; panel shows "No stamp" while the status line and placements still use the stale stamp, seeding bindings with *empty* props (schema lookup falls back to default).
@@ -334,7 +334,7 @@ Both remaining phases landed together (terrain brush expansion + transform gizmo
 
 ## Bevy 0.18 → 0.20 upgrade — October 2026
 
-Plan + outcome record: `docs/BEVY_0_20_UPGRADE_PLAN.md` (§8 = Phase 1 / 0.19,
+Plan + outcome record: `docs/archive/BEVY_0_20_UPGRADE_PLAN.md` (§8 = Phase 1 / 0.19,
 §9 = Phase 2+3 / 0.20). **All phases landed 2026-10-27** and were visually
 verified by the user. The engine is on bevy 0.20.0 / avian3d 0.8.0 /
 bevy_egui 0.43.1 / egui_dock 0.21.1 / egui 0.36.2 / wgpu+naga 30 / wesl 0.6.
@@ -641,7 +641,7 @@ Hack is in the chain (it compares against the face that owns `◻`, now Hack) �
 ## Baked lighting review + dynamic lighting (probes, blob shadows) — October 2026
 
 Full write-ups: `docs/LIGHTING.md` (reference + review) and
-`docs/DYNAMIC_LIGHTING_PLAN.md` (investigation + as-built design). Things
+`docs/archive/DYNAMIC_LIGHTING_PLAN.md` (investigation + as-built design). Things
 worth remembering that aren't obvious from the code:
 
 - **The toon band bug was a transfer-function problem, not a bake problem.**
@@ -794,7 +794,7 @@ join as `#[serde(default)]` fields.
 - Gotcha: `Quat::angle_between` uses glam's `acos_approx`, only ~1e-3 accurate
   near zero — a test asserting `< 1e-4` fails on quaternions that match to 1 ulp.
   Compare rotated basis vectors instead.
-- Lighting investigation for plugin-spawned objects: `docs/PLUGIN_LIGHTING_PLAN.md`.
+- Lighting investigation for plugin-spawned objects: `docs/archive/PLUGIN_LIGHTING_PLAN.md`.
   Headline facts verified in bevy 0.20 source: `ToonMaterial` has no `#[bindless]`,
   and `combined_bind_group::bindless_slot_count` needs *both* halves bindless, so
   every `ExtendedMaterial<StandardMaterial, ToonMaterial>` is its own bind group
@@ -803,7 +803,7 @@ join as `#[serde(default)]` fields.
   `on_scene_ready` are host-private and the observer is attached **per entity**
   (`spawn_interactable_scene`, the player, editor previews), so a plugin's
   `WorldAssetRoot` scene can't get converted today at all.
-- Implemented 2026-10-31 (`docs/PLUGIN_LIGHTING_PLAN.md` header has the as-built
+- Implemented 2026-10-31 (`docs/archive/PLUGIN_LIGHTING_PLAN.md` header has the as-built
   summary). Decisions: ABI 10 yes, blob shadows no (also not on characters),
   dedupe lightmapped conversions no. The trap found while doing it: once probe-lit
   materials are shared, `sync_dynamic_lit_source` must **copy** the material
@@ -1505,7 +1505,7 @@ Also: profiling builds set `TRACE_CHROME` to `$TMPDIR/trace-<µs>.json` in `lib.
 
 ## Scene pass replacement: plan written, not started — 6 November 2026 (Phase 1 landed; see the entry below)
 
-`docs/SCENE_PASS_PLAN.md`. Key verified facts it rests on: bevy 0.20's per-view graph is the
+`docs/archive/SCENE_PASS_PLAN.md`. Key verified facts it rests on: bevy 0.20's per-view graph is the
 **Core3d schedule** (sets Prepass→MainPass→EarlyPostProcess→PostProcess; passes are `ViewQuery` +
 `RenderContext` systems — post_process.rs is the in-repo precedent); prepass/depth textures are
 bevy_core_pipeline, not bevy_pbr; `extract_meshes_for_gpu_building` is change-driven (static

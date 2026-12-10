@@ -455,7 +455,7 @@ pub fn compute_ao(
 // ============================================================================
 
 /// Indirect light split by what lit the surface it bounced off (sun-arc
-/// bake, `docs/SUN_ARC_PLAN.md` §7): each source scales differently with the
+/// bake, `docs/archive/SUN_ARC_PLAN.md` §7): each source scales differently with the
 /// time of day, so the walk keeps them apart instead of summing them.
 pub type BounceSplit<const K: usize> = super::lightmap::Reemission<K>;
 

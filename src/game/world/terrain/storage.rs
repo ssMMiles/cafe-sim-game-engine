@@ -28,7 +28,7 @@ const CHUNK_MAGIC: &[u8; 4] = b"TCNK";
 /// Chunk (`.terrain`) format version. Version 2: chunk_x/chunk_y changed from
 /// u32 to i32 for infinite terrain support. Version 3 replaced the never-used
 /// `MaterialData` stub with the chunk's [`PaintData`] grid (terrain
-/// painting, `docs/TERRAIN_PAINTING_PLAN.md`); v2 files are still read (see
+/// painting, `docs/archive/TERRAIN_PAINTING_PLAN.md`); v2 files are still read (see
 /// [`legacy::ChunkDataV2`]) and come up as all-default-layer.
 const CHUNK_FORMAT_VERSION: u32 = 3;
 /// `world.meta` format version. Version 3 added [`EnvironmentData`],
@@ -84,7 +84,7 @@ pub struct WorldMetadata {
     /// registry by `seed_placed_ids` on world load.
     pub next_entity_id: u64,
     /// The ground-material layers this world's paint samples index
-    /// (`docs/TERRAIN_PAINTING_PLAN.md`). Layer 0 is what unpainted ground
+    /// (`docs/archive/TERRAIN_PAINTING_PLAN.md`). Layer 0 is what unpainted ground
     /// shows. World-wide, like the environment, so it lives here and not in
     /// the chunks.
     pub palette: TerrainPalette,
@@ -182,7 +182,7 @@ impl EnvironmentData {
     }
 
     /// The sun's path through the day. The authored sun is its **noon**,
-    /// which is also what lightmaps are baked under (`docs/SUN_ARC_PLAN.md`).
+    /// which is also what lightmaps are baked under (`docs/archive/SUN_ARC_PLAN.md`).
     pub fn sun_arc(&self) -> engine_api::SunArc {
         engine_api::SunArc::from_noon(-self.sun_transform().forward().as_vec3())
     }

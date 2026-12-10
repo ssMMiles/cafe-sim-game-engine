@@ -12,8 +12,8 @@ is the source of truth).
 
 Original draft:
 Status: draft 2026-10-28, awaiting decisions in §7. Builds on
-`docs/UNDO_REDO_PLAN.md` §8 and the shipped prefab system
-(`docs/PREFABS_PLAN.md`: `PrefabLibrary` keyed by name, loaded from
+`docs/archive/UNDO_REDO_PLAN.md` §8 and the shipped prefab system
+(`docs/archive/PREFABS_PLAN.md`: `PrefabLibrary` keyed by name, loaded from
 `assets/prefabs/*.prefab` natively and OPFS `prefabs/` on web).
 
 ## 1. Findings — what the code does today that shapes the design

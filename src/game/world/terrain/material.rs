@@ -168,7 +168,7 @@ impl TerrainMaterial {
 }
 
 /// Terrain is **not** drawn by `MaterialPlugin` any more: `gfx::scene_pass`
-/// owns its extraction, pipelines and passes (docs/SCENE_PASS_PLAN.md,
+/// owns its extraction, pipelines and passes (docs/archive/SCENE_PASS_PLAN.md,
 /// Phase 1). This impl survives only because `MeshMaterial3d<M>` — the
 /// authoring component, which deliberately did not change — is bounded on
 /// `M: Material`. Nothing reads it.

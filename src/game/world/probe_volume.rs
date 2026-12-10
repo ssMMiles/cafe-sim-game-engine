@@ -4,7 +4,7 @@
 //! fed by the chunk streamer when a chunk arrives and by the bake when it
 //! finishes, and emptied as chunks unload. The volume texture that dynamic
 //! objects actually sample is assembled from it — see the plan in
-//! `docs/DYNAMIC_LIGHTING_PLAN.md` §8.
+//! `docs/archive/DYNAMIC_LIGHTING_PLAN.md` §8.
 
 use bevy::prelude::*;
 use std::{collections::HashMap, sync::Arc};

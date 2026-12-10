@@ -365,7 +365,7 @@ pub fn ray_triangle(origin: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Op
 /// through it unattenuated, so sun, AO, bounce and probe rays all see the sky
 /// through the cafe's windows instead of baking the interior as if they were
 /// walls. The filter is Blend only — if alpha *masking* ever converts
-/// (`docs/TRANSPARENCY_PLAN.md` §6.1), masked foliage should keep occluding.
+/// (`docs/archive/TRANSPARENCY_PLAN.md` §6.1), masked foliage should keep occluding.
 /// A material not yet in `Assets` counts as opaque: glass whose material
 /// hasn't loaded is the rare, conservative case.
 pub fn collect_occluder_triangles(
@@ -721,7 +721,7 @@ mod tests {
 
     /// Window glass (`ToonMaterial::alpha_blend`) lets light through: a Blend
     /// material under static scenery contributes no occluder triangles, while
-    /// an opaque one right next to it does (`docs/TRANSPARENCY_PLAN.md` §4).
+    /// an opaque one right next to it does (`docs/archive/TRANSPARENCY_PLAN.md` §4).
     #[test]
     fn alpha_blended_materials_do_not_occlude() {
         use crate::game::world::objects::{PlacedKind, PlacedObject};

@@ -103,7 +103,7 @@ pub fn run() {
                 ..default()
             })
             // Nothing of ours renders through bevy_pbr: every material has
-            // its own pass (`game::gfx::scene_pass`, docs/SCENE_PASS_PLAN.md
+            // its own pass (`game::gfx::scene_pass`, docs/archive/SCENE_PASS_PLAN.md
             // Phase 5). With it gone go clustered lighting, GPU mesh
             // preprocessing, the binned phases and the `mesh_view` bind
             // groups — ~1.5 ms a frame that was being spent on nothing.

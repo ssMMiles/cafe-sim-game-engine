@@ -2,7 +2,7 @@
 //
 // All lighting is baked, in "lightmap units" (1.0 = full base colour), as
 // three maps a bake writes per surface (lightmaps v16, `baking/baked.rs`,
-// docs/SUN_ARC_PLAN.md): the placed lights' direct light, the sun map (when
+// docs/archive/SUN_ARC_PLAN.md): the placed lights' direct light, the sun map (when
 // along the day each texel sees the sun) and the indirect terms split by
 // what lit them. The runtime combines them with the scene's time of day
 // (`scene_baked_radiance`) and does no other light evaluation: sample,
@@ -12,11 +12,11 @@
 // probe volume instead (`ToonShading.source == 2`): four 3D textures holding
 // L1 coefficients and the sun's visibility on a toroidal world lattice, from
 // which the same radiance is reconstructed per pixel — see
-// docs/DYNAMIC_LIGHTING_PLAN.md §8. Either way the banding below is shared. That keeps the WASM/WebGPU path free of
+// docs/archive/DYNAMIC_LIGHTING_PLAN.md §8. Either way the banding below is shared. That keeps the WASM/WebGPU path free of
 // shadow maps and clustered lighting entirely.
 
 // The material is standalone (engine-api `ToonMaterial`) and drawn by our own
-// scene pass (`src/game/gfx/scene_pass`, docs/SCENE_PASS_PLAN.md): the
+// scene pass (`src/game/gfx/scene_pass`, docs/archive/SCENE_PASS_PLAN.md): the
 // varyings and the per-instance winding flag come from our modules, and
 // nothing here reads bevy_pbr at all.
 import package::shaders::scene::mesh_io::{VertexOutput, FragmentOutput};

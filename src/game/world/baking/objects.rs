@@ -55,7 +55,7 @@ pub struct ObjectBakeJob {
 /// their own cache (bbox + 80 m ray reach), which overlapped almost
 /// entirely — dozens of copies of the same tiles, and since the paint-aware
 /// albedo grid rides along, twice the bytes. One region-wide extract instead,
-/// as `docs/GPU_OBJECT_BAKE_PLAN.md` suggested.
+/// as `docs/archive/GPU_OBJECT_BAKE_PLAN.md` suggested.
 pub struct ObjectBakePass {
     pub jobs: Vec<ObjectBakeJob>,
     pub cache: BakeHeightCache,
@@ -263,7 +263,7 @@ pub fn collect_object_bake_jobs(
 /// parallelises: rasterisation resolves overlapping triangles in order, while
 /// shading is independent per texel. The split is also what a GPU bake would
 /// need — step 1's buffer is what it would upload. See
-/// `docs/GPU_OBJECT_BAKE_PLAN.md`.
+/// `docs/archive/GPU_OBJECT_BAKE_PLAN.md`.
 ///
 /// `async` only for the browser: on wasm this runs on the main thread, so it
 /// yields ([`pacing::breathe`]) between work bands to keep the tab alive;
@@ -396,7 +396,7 @@ pub async fn run_object_bake_jobs(
 ///
 /// Exists to answer one question before anyone ports this to the GPU: is the
 /// cost actually in the ray casting, or somewhere unglamorous like the EXR
-/// writes? See `docs/GPU_OBJECT_BAKE_PLAN.md`.
+/// writes? See `docs/archive/GPU_OBJECT_BAKE_PLAN.md`.
 #[derive(Default)]
 struct BakeStats {
     sub_meshes: usize,
@@ -481,7 +481,7 @@ fn world_bounds(mesh: &Mesh, world_mat: &Mat4) -> (Vec3, Vec3) {
 ///
 /// This is also exactly what a GPU bake would upload per sub-mesh, in place
 /// of the heightmap the terrain compute shader reads — see
-/// `docs/GPU_OBJECT_BAKE_PLAN.md`.
+/// `docs/archive/GPU_OBJECT_BAKE_PLAN.md`.
 #[derive(Clone, Copy)]
 struct TexelGeom {
     world_pos: Vec3,
@@ -645,7 +645,7 @@ const TEXEL_BAND: usize = 1 << 16;
 ///
 /// Two passes, as the CPU terrain bake does (`terrain::bake_chunk`): the
 /// terms that vary over metres — ambient occlusion and indirect bounce,
-/// ~98 % of the ray cost (`docs/GPU_OBJECT_BAKE_PLAN.md`, "Re-measured") —
+/// ~98 % of the ray cost (`docs/archive/GPU_OBJECT_BAKE_PLAN.md`, "Re-measured") —
 /// are evaluated on a lattice `cpu_lowfreq_downsample` texels apart and
 /// bilinearly interpolated, while the sun shadow and the local-light shadows
 /// — the sharp terms the toon bands key off — stay per texel.

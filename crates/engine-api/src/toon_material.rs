@@ -42,7 +42,7 @@ pub enum ToonSource {
     /// A baked lightmap sampled through UV1 — static level geometry.
     Lightmap = 1,
     /// The irradiance probe volume sampled at the fragment's world position
-    /// — anything that moves. See `docs/DYNAMIC_LIGHTING_PLAN.md`.
+    /// — anything that moves. See `docs/archive/DYNAMIC_LIGHTING_PLAN.md`.
     ProbeVolume = 2,
 }
 
@@ -174,13 +174,13 @@ pub struct ToonMaterial {
     /// its own and no fog on the pane; both belong to what's behind it) —
     /// and, still lit: it keeps its lightmap or probe source like any toon
     /// surface. It also stops occluding in the bake (the host's BVH skips
-    /// it), so sunlight passes through. `docs/TRANSPARENCY_PLAN.md`.
+    /// it), so sunlight passes through. `docs/archive/TRANSPARENCY_PLAN.md`.
     pub alpha_blend: bool,
 
     /// Per-instance baked lightmap, the sharp part: the direct light of every
     /// placed point/spot light, in lightmap units (1.0 = full base colour).
     /// The sun and everything indirect live in [`Self::sun_map`] and
-    /// [`Self::indirect`]; the host's `docs/SUN_ARC_PLAN.md` has the layout.
+    /// [`Self::indirect`]; the host's `docs/archive/SUN_ARC_PLAN.md` has the layout.
     /// Defaults to the shared 1×1 white texel so the binding is always valid.
     #[texture(100)]
     #[sampler(101)]
@@ -359,7 +359,7 @@ impl Default for ToonMaterial {
 
 /// Toon materials are **not** drawn by `MaterialPlugin`: the host's scene pass
 /// owns their extraction, pipelines and passes (`src/game/gfx/scene_pass`,
-/// `docs/SCENE_PASS_PLAN.md`). This impl survives only because
+/// `docs/archive/SCENE_PASS_PLAN.md`). This impl survives only because
 /// `MeshMaterial3d<M>` — the authoring component, deliberately unchanged — is
 /// bounded on `M: Material`. Nothing reads it; the real pipeline derives
 /// culling and `TOON_DOUBLE_SIDED` from [`ToonMaterialKey`] itself.
@@ -447,7 +447,7 @@ mod tests {
 
     /// glTF `BLEND` becomes a transparent toon material — and nothing else
     /// does: `Mask` stays opaque (Blend-only by design,
-    /// `docs/TRANSPARENCY_PLAN.md` §6.1) and so does a plain material.
+    /// `docs/archive/TRANSPARENCY_PLAN.md` §6.1) and so does a plain material.
     #[test]
     fn only_blend_converts_to_a_transparent_material() {
         let glass = GltfMaterial {

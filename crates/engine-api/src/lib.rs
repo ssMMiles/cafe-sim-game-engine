@@ -91,7 +91,7 @@ pub use unlit_material::{UnlitMaterial, UnlitUniform};
 /// - 20: [`OutlineWeight`] — per-mesh override of the outline post-process's
 ///   automatic, size-based edge weighting.
 /// - 21: [`TimeOfDay`] and [`SunArc`] — the time of day a plugin drives, and
-///   the per-world arc it moves the sun along (`docs/SUN_ARC_PLAN.md`).
+///   the per-world arc it moves the sun along (`docs/archive/SUN_ARC_PLAN.md`).
 /// - 22: [`ToonMaterial::sun_map`] / [`ToonMaterial::indirect`] and
 ///   [`ToonShading::baked`] — the sun-arc bake's extra lightmap layers.
 pub const ENGINE_SCRIPTS_ABI_VERSION: u32 = 22;

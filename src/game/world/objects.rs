@@ -76,12 +76,12 @@ pub struct PlacedEntityRecord {
     /// Id of the [`PlacedKind::Group`] this entity is filed under in the
     /// editor's outliner, if any. Purely organisational: no transform
     /// parenting, and the entity streams with its own chunk regardless of
-    /// where the group lives (see `docs/EDITOR_UI_DESIGN.md` §7).
+    /// where the group lives (see `docs/archive/EDITOR_UI_DESIGN.md` §7).
     pub parent: Option<u64>,
     /// Set on the root of a prefab instance. Members are expanded from the
     /// prefab library at spawn and never written to chunk files, which is
     /// what makes a prefab edit reach every instance
-    /// (`docs/PREFABS_PLAN.md`).
+    /// (`docs/archive/PREFABS_PLAN.md`).
     pub prefab: Option<PrefabInstanceData>,
 }
 

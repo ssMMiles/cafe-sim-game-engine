@@ -3,7 +3,7 @@
 //! Bevy's `GizmoRenderPlugin` installs its 3D line pipeline only when
 //! `PbrPlugin` is in the app, and builds it on `MeshPipeline`'s view bind
 //! group layout; everything that pipeline uses inside `bevy_gizmos_render` is
-//! private. So with `PbrPlugin` gone (`docs/SCENE_PASS_PLAN.md`, Phase 5) the
+//! private. So with `PbrPlugin` gone (`docs/archive/SCENE_PASS_PLAN.md`, Phase 5) the
 //! editor's transform gizmo, selection boxes, light markers and avian's
 //! collider view would simply vanish. This is the replacement, over the
 //! *main-world* half of bevy_gizmos, which is public and unchanged: the

@@ -55,7 +55,7 @@ radiance = sun_rgb * (ndotl * shadow)                     // direct sun
 ```
 
 **Since v16 a bake stores that as three maps, split by what changes with
-the time of day** (`baking/baked.rs`, `docs/SUN_ARC_PLAN.md`): the placed
+the time of day** (`baking/baked.rs`, `docs/archive/SUN_ARC_PLAN.md`): the placed
 lights' direct light (constant); the **sun map** — when along the world's
 arc each texel sees the sun, as up to two (terrain) or four (objects)
 `(on, off)` day-fraction intervals, swept with 32 shadow rays and bisected;
@@ -130,7 +130,7 @@ Two things to know about it:
 |---|---|---|
 | CPU terrain | `baking/terrain.rs` | WebGL2, or `use_gpu = false`, or no `TerrainChunkRegistry` |
 | GPU terrain | `baking/gpu.rs` + `assets/shaders/lightmap_bake.wgsl` | Any adapter reporting compute, **including WebGPU** — gated on the runtime `gpu::GpuBakeSupported` flag, never a `cfg` |
-| CPU objects | `baking/objects.rs` | Every platform. There is no GPU object path (`docs/GPU_OBJECT_BAKE_PLAN.md`) |
+| CPU objects | `baking/objects.rs` | Every platform. There is no GPU object path (`docs/archive/GPU_OBJECT_BAKE_PLAN.md`) |
 | CPU probes | `baking/probes.rs` | Every platform. Reuses `BakeLighting`, the BVH and the height cache unchanged |
 
 They must agree texel for texel, which is why `BakedLight` is `#[repr(C)]`
@@ -665,7 +665,7 @@ has looked at them yet. They are five named constants at the top of
   carries no colour from the surface it bounced off — only from the lamp
   that lit it. Terrain does carry colour since painting Phase 4: pale sand
   bounces more (and warmer) light than dark rock.
-- There is no GPU object bake (`docs/GPU_OBJECT_BAKE_PLAN.md`). Object
+- There is no GPU object bake (`docs/archive/GPU_OBJECT_BAKE_PLAN.md`). Object
   bounce in particular runs per texel with no coarse-grid shortcut, which
   that document argues is the cheap speed-up nobody has taken.
 - The editor thumbnail rig renders `StandardMaterial` under a real
@@ -696,7 +696,7 @@ What changed in the baked data, and why. Bumping
 | 12 | Re-emission includes the sky, through one shared `BakeLighting::reemitted` — the probe gather already did and the lightmap bounce did not. The object bake lifts its heightmap DDA origin 0.5 up, as the other bakers do; object texels at ground level were losing the sun and every local light on the first step |
 | 13 | A terrain hit re-emits the painted ground's colour: the bounce albedo follows the paint map (terrain painting Phase 4) |
 | 14 | The direct sun moves out of RGB into **alpha** as the bare term `ndotl × shadow`; RGB keeps indirect + ambient×AO + placed lights, and the shader multiplies alpha by the scene's `sun_rgb`. The sun's colour and intensity became runtime settings for lightmapped geometry (§1). EXR is RGBA now |
-| 15 | Alpha is the bare visibility; `ndotl` moved to the shader against the time of day's sun, so form shading turns with it (sun arc phase 0, `docs/SUN_ARC_PLAN.md`) |
+| 15 | Alpha is the bare visibility; `ndotl` moved to the shader against the time of day's sun, so form shading turns with it (sun arc phase 0, `docs/archive/SUN_ARC_PLAN.md`) |
 | 16 | The sun-arc bake: three maps per surface in one multi-layer EXR — placed lights' direct light; the sun map of lit intervals along the day; indirect split into lights / sky / sun at three key times plus AO (§1). Probes v15: the sun as an interval and the L1 part's daylight shares |
 
 Runtime changes, which need no re-bake:

@@ -1,13 +1,14 @@
 # Graphics pipeline: technical reference
 
-As built on 2026-11-04 (Bevy 0.20, `webgpu` on the web). This is the map of
-the whole graphics stack: every camera, target, material, pass and the data
-that feeds them. Where a subsystem has its own reference, this doc
-summarises it and links to it rather than repeating it. For the short,
-human-readable version, see [`GRAPHICS_OVERVIEW.md`](GRAPHICS_OVERVIEW.md).
+Written 2026-11-04, **brought up to date 2026-12-10** (Bevy 0.20, `webgpu`
+on the web, engine-api ABI 22, lightmaps v16, probes v15). This is the map
+of the whole graphics stack: every camera, target, material, pass and the
+data that feeds them. Where a subsystem has its own reference, this doc
+summarises it and links to it rather than repeating it. For the plain-English
+version, see the renderer chapter of [`ENGINE_GUIDE.md`](ENGINE_GUIDE.md) §7.
 
-Paths are relative to the repo root. `file:line` references were correct on
-the date above. Line numbers drift, but the names don't.
+Paths are relative to the repo root. Line numbers drift; the names don't, so
+this revision cites names rather than lines.
 
 **Contents**
 - §1 Doc map
@@ -35,15 +36,18 @@ the date above. Line numbers drift, but the names don't.
 
 | Topic | Reference | Status |
 |-------|-----------|--------|
-| Everything lighting: units, the bake equation, the toon curve, knobs, invariants, defects | [`LIGHTING.md`](LIGHTING.md) | As-built. Parts of §2/§6.2 predate the incremental probe fill (§18) |
+| Plain-English tour of the whole engine | [`ENGINE_GUIDE.md`](ENGINE_GUIDE.md) | Current (2026-12-10) |
+| Everything lighting: units, the bake equation, the sun arc, the toon curve, knobs, invariants, defects | [`LIGHTING.md`](LIGHTING.md) | As-built at lightmaps v16 |
 | Outline pass | [`EDGE_DETECTION.md`](EDGE_DETECTION.md) | As-built |
 | Fog + god rays | [`ATMOSPHERE.md`](ATMOSPHERE.md) | As-built |
-| Probe volume + blob shadows design | [`DYNAMIC_LIGHTING_PLAN.md`](DYNAMIC_LIGHTING_PLAN.md) | §8 was as-built on 2026-10-28; its numbers are stale (§18) |
-| Plugin-spawned objects' lighting | [`PLUGIN_LIGHTING_PLAN.md`](PLUGIN_LIGHTING_PLAN.md) | Header current, body historical |
-| Moving the object bake to the GPU | [`GPU_OBJECT_BAKE_PLAN.md`](GPU_OBJECT_BAKE_PLAN.md) | Plan; stage 1 done |
+| Reading frame cost | [`PERFORMANCE.md`](PERFORMANCE.md), [`SCENE_PASS_BASELINE.md`](SCENE_PASS_BASELINE.md) | Current |
 | Tracing the web build; measured hitches | [`WEB_PROFILING.md`](WEB_PROFILING.md) | Current |
-| 0.18 → 0.20 migration (render graph → systems, naga_oil → WESL) | [`BEVY_0_20_UPGRADE_PLAN.md`](BEVY_0_20_UPGRADE_PLAN.md) | Historical record |
-| Bevy 0.17 render graph | `RENDER_GRAPH.md`, `BEVY_RENDER_GRAPH_NODES.md` | **Obsolete**: that API no longer exists |
+| Known perf costs and bugs | [`REVIEW_PERFORMANCE.md`](REVIEW_PERFORMANCE.md), [`REVIEW_BUGS.md`](REVIEW_BUGS.md) | 2026-12-10 |
+| How the scene pass, probes, transparency, sun arc, painting were designed | [`archive/`](archive/README.md) (`SCENE_PASS_PLAN`, `DYNAMIC_LIGHTING_PLAN`, `TRANSPARENCY_PLAN`, `SUN_ARC_PLAN`, `TERRAIN_PAINTING_PLAN`, `BEVY_0_20_UPGRADE_PLAN`) | Historical |
+
+The Bevy 0.17 render-graph guides (`RENDER_GRAPH.md`,
+`BEVY_RENDER_GRAPH_NODES.md`) were deleted on 2026-12-10: that API no longer
+exists. They are in git history.
 
 ---
 
@@ -53,18 +57,23 @@ the date above. Line numbers drift, but the names don't.
 MAIN WORLD (Update / PostUpdate)
   streaming: chunk meshes + lightmaps + probes arrive      (§13)
   glTF scenes → toon conversion (on_scene_ready)           (§5.4)
-  ToonLook / sky / edge uniforms follow the environment     (§6)
-  probe volume: fill newly exposed slab within budget       (§6.3)
+  ToonLook follows the environment + TimeOfDay             (§6)
+  probe volume: fill newly exposed slab within budget       (§6.2)
   editor: egui pass (EguiPrimaryContextPass), gizmos
         │ extract
         ▼
-RENDER WORLD, gameplay Camera3d → GameRenderTarget (Rgba16Float, MSAA ×4, window-sized)
+RENDER WORLD, gameplay Camera3d → GameRenderTarget (Rgba16Float, MSAA ×4, window- or tab-sized)
   probe uploads  write_texture into the 4 volume textures   (RenderSystems::PrepareResources)
+  scene pass     extract → queue (per view, grouped by material+mesh) → prepare
+                 (instance buffer, joint buffer, SceneUniform, bind group 0)
   Core3d:
-    Prepass        depth + world normals    (every opaque mesh; sky dome writes normals, no depth)
-    MainPass       opaque: terrain, toon objects, sky dome, StandardMaterial bits
-                   transparent: glass (alpha_blend toon), blob shadows, placement preview, brush disc, gizmos
-    PostProcess    tonemapping (Linear) → edge detection (per MSAA sample) → atmosphere
+    Prepass slot  scene_pass (before bevy's early_prepass, which is suppressed):
+                  ONE render pass — colour + depth + world normals (2nd colour target)
+                  opaque (terrain, toon) → background (sky dome) → transparent
+                  (glass, blob shadows, ghost, brush disc; back to front)
+                  then copy depth → ViewPrepassTextures.depth
+                  gizmo lines (scene_pass::gizmos)
+    PostProcess   tonemapping (Linear) → edge detection (per MSAA sample) → atmosphere
     upscaling
         ▼
 RENDER WORLD, Camera2d → window
@@ -72,11 +81,17 @@ RENDER WORLD, Camera2d → window
   editor:   egui dock; the viewport tab draws the target as an egui texture
 ```
 
-Nothing lights a surface at runtime. Every pixel's brightness is a baked
-number: a lightmap texel, or a probe sample plus a sun term. That number
-goes through the per-world **toon curve** (5 bands by default) and is
-multiplied by the base colour. The outline pass then draws lines from the
-prepass.
+Nothing lights a surface at runtime. Every pixel's brightness is baked
+numbers — a lightmap's three maps, or a probe sample — combined with the time
+of day from the scene uniform. That goes through the per-world **toon curve**
+(5 bands by default) and is multiplied by the base colour. The outline pass
+then draws lines from the depth and normal targets.
+
+Bevy's own `early_prepass` / `main_opaque_pass_3d` / transparent passes would
+still begin and resolve a full MSAA render pass each frame with nothing in
+them, so `suppress_bevy_core3d_phases` removes their phase entries for every
+view the scene pass draws (after `prepare_prepass_textures`, before the camera
+driver). See `src/game/gfx/scene_pass/mod.rs`.
 
 ---
 
@@ -86,14 +101,14 @@ prepass.
 |--------|-------|--------|--------|--------------------|
 | Gameplay `Camera3d` (`PlayerCamera`) | `src/game/gfx/camera.rs`, spawned `OnEnter(InGame)` | `GameRenderTarget` image | 0 | `Hdr`, `Msaa::Sample4` (bevy's default — `Camera` requires `Msaa`), `DepthPrepass`, `NormalPrepass`, `Tonemapping::Linear`, `EdgeDetectionSettings`, `AtmosphereSettings` (no `Fxaa` since 2026-11-17) |
 | Presentation `Camera2d` | `camera.rs` | window | 1 | `PrimaryEguiContext`, `IsDefaultUiCamera`, `Msaa::Off` (it only blits an already-antialiased image) |
-| Main-menu `Camera2d` | `src/menu/mod.rs:58` | window | 0 (default) | despawned on leaving the menu |
-| Editor thumbnail rig | `src/editor/thumbnails.rs:186-221` | 128 px `Rgba8UnormSrgb` per job | 7 | `is_active: false` until a job; `Tonemapping::Linear`; own `DirectionalLight` (12 000 lux) |
-| cafe-sim thumbnails | `plugins/cafe-sim/src/thumbnails.rs:68-90` | 256² `Bgra8UnormSrgb` each | 8 + i | default tonemapping (see §17) |
+| Main-menu `Camera2d` | `src/menu/mod.rs` | window | 0 (default) | despawned on leaving the menu |
+| Editor thumbnail rig | `src/editor/thumbnails.rs` | 128 px `Rgba8UnormSrgb` per job | 7 | `is_active: false` until a job; `Tonemapping::Linear`; no light (subjects render flat: lightmap source, no lightmap) |
+| cafe-sim thumbnails | `plugins/cafe-sim/src/thumbnails.rs` | 256² `Bgra8UnormSrgb` each | 8 + i | `Tonemapping::Linear` |
 
 **Projection.** Perspective, `near` 0.1 and `far` 1000 (Bevy defaults; the
 depth buffer is reverse-Z infinite, so depth = `0.1 / distance`). The fov
 spawns at π/5. In gameplay, `camera_follow` sets it every frame: π/2.5
-(72°) in first person, π/5 (36°) in third (`camera.rs:34-35, 293, 319`). The
+(72°) in first person, π/5 (36°) in third (`FOV_FIRST_PERSON` / `FOV_THIRD_PERSON` in `camera.rs`). The
 editor keeps whatever the camera has.
 
 **Layers.**
@@ -152,87 +167,95 @@ slightly more grazing edges at higher resolution; `EdgeStyle` may want
 retuning. The editor viewport always worked this way, so this makes
 gameplay match it rather than introducing the behaviour.
 
-egui is configured with `UiRenderOrder::BevyUiAboveEgui` (`src/editor/ui/mod.rs:74-77`).
+egui is configured with `UiRenderOrder::BevyUiAboveEgui` (`src/editor/ui/mod.rs`).
 
 ---
 
 ## 5. Materials
 
-Both lit materials are standalone Bevy `Material`s (since 2026-11-06; they
-were `ExtendedMaterial`s over `StandardMaterial` before). All lighting is
-baked, so the only surface data they need is a colour, an optional texture
-and whether the surface is double-sided — the PBR base was a uniform and
-bindings nobody read. Both are opaque and opt out of shadow passes
-(`enable_shadows() -> false`: nothing casts a real-time shadow).
+Four material types, all standalone Bevy `Material`s, all drawn by our own
+scene pass (`src/game/gfx/scene_pass/`) — **none** through `MaterialPlugin`,
+and bevy_pbr isn't loaded at all. The `impl Material` on each survives only
+because `MeshMaterial3d<M>` is bounded on it. Every material bind group is
+**group 1**; group 0 is the scene pass's (§5.0). All lighting is baked, so
+the surface data they need is small: a colour, an optional texture, sidedness
+and the baked inputs.
 
-**Written with a future scene pass of our own in mind.** Neither fragment
-shader imports bevy's PBR modules: they read the vertex-output struct, the
-mesh flags (for the double-sided winding correction) and their own bind
-group, nothing else. The Rust types hold plain data and handles. So the
-contract a replacement renderer must honour is just: the vertex transform,
-each material's bind group, and `ToonMaterialKey` (culling + the
-`TOON_DOUBLE_SIDED` def).
+### 5.0 Bind group 0 (shared by every scene-pass draw)
 
-### 5.1 `ToonMaterial`
-
-Placed meshes, the player, and plugin pieces.
-- Types: `crates/engine-api/src/toon_material.rs` (shared with plugin dylibs; ABI-gated, 14).
-- Host sync: `src/game/gfx/toon_material.rs`.
-- Shaders: `assets/shaders/toon_lighting.wesl` (fragment; also writes the
-  facing normal to the edge detector's target), vertex `scene/mesh_vertex.wesl`.
-  There is no separate prepass since 2026-11-08: the scene pass is one
-  geometry pass with the normal texture as a second colour target.
-- Pipeline key: `ToonMaterialKey { double_sided, alpha_blend }`. `alpha_blend`
-  (glTF `alphaMode: BLEND`, ABI 19) moves the material to the scene pass's
-  transparent layer — alpha-blended, depth-tested but not written, normal
-  target masked (no outline of its own, no fog on the pane) — still lit from
-  its lightmap or the probes, and skipped by the bake's occluder BVH so light
-  passes through (`docs/TRANSPARENCY_PLAN.md`). Double-sided → no culling
-  and the `TOON_DOUBLE_SIDED` def, which flips the normal of a back face
-  (winding-corrected for mirrored meshes) — for probe lighting and for the
-  edge detector alike. Single-sided → back faces culled.
+`assets/shaders/scene/bindings.wesl`, built in `prepare_scene_bind_group`:
 
 | Binding | What |
 |---------|------|
-| 0 | `ToonSurfaceUniform { base_color (linear), uv_transform }`, derived from the material's fields |
-| 1/2 | `base_color_texture` + sampler (bevy's white fallback when `None`) |
-| 100/101 | `lightmap` texture + sampler (an object's baked EXR; else the 1×1 white `DefaultToonLightmap`) |
-| 102 | `ToonShading` uniform: `source` (1 lightmap / 2 probes), `unlit`, `probe_cell_size`, `probe_dims`, `sun_dir`, `sun_rgb`, `curve` (bands, floor, white, gamma) |
+| 0 | Bevy's `View` uniform (dynamic offset — what makes the group per-view) |
+| 1 | `SceneInstance` storage array: `world_from_local`, `normal_from_local` (inverse transpose), flags (bit 0 = positive determinant; bits 1–2 = outline weight level), `skin_index` |
+| 2 | Joint matrices for skinned meshes (`skin.rs`), indexed from `skin_index` |
+| 3 | `SceneUniform`: `sun_dir`, `sun_rgb` (for the current time of day), `curve` (toon curve), `probe` (volume dims + cell size), `day` (t, daylight, sky light), `ambient`, `bounce_keys` — seven `vec4`s, rewritten every frame from `ToonLook` |
+
+A draw is one `(material, mesh)` run; `@builtin(instance_index)` indexes the
+instance array directly (`firstInstance + i`), so there is no per-draw
+uniform.
+
+### 5.1 `ToonMaterial`
+
+Placed meshes, the player, plugin pieces, glass.
+- Types: `crates/engine-api/src/toon_material.rs` (shared with plugin dylibs; ABI-gated).
+- Host side: `src/game/gfx/toon_material.rs` (`ToonLook`, shared default images).
+- Shaders: vertex `scene/mesh_vertex.wesl` (instance transform, or the
+  `SKINNED` joint blend), fragment `toon_lighting.wesl` (colour, plus the
+  facing normal and outline weight into the normal target).
+- Pipeline key: `ToonMaterialKey { double_sided, alpha_blend }`. Double-sided
+  → no culling and the `TOON_DOUBLE_SIDED` def, which flips back-face normals
+  (winding-corrected for mirrored instances) for both shading and the edge
+  detector. `alpha_blend` (glTF `alphaMode: BLEND`) → the transparent layer:
+  alpha-blended, depth-tested, no depth or normal write (no outline, no fog
+  on the pane), still lit, and skipped by the bake's occluder BVH so light
+  passes through (`archive/TRANSPARENCY_PLAN.md`). The view adds MSAA, the
+  target format and whether a normal target exists (`SCENE_NORMAL_TARGET`).
+
+| Binding | What |
+|---------|------|
+| 0 | `ToonSurfaceUniform { base_color (linear), uv_transform }` |
+| 1/2 | `base_color_texture` + sampler (Bevy's white fallback when `None`) |
+| 100/101 | `lightmap` (the **radiance** map: placed lights' direct light) + linear sampler; 1×1 white `DefaultToonLightmap` until baked |
+| 102 | `ToonShading { source (1 lightmap / 2 probes), unlit, baked, _pad }` |
 | 103/104 | probe `c0` 3D texture + its repeat/linear sampler |
 | 105–107 | probe `c1`–`c3` |
+| 108 | `sun_map` (`2d_array`): the texel's lit `(on, off)` day intervals |
+| 109 | `indirect` (`2d_array`): AO + bounce split by source |
 
-Fragment logic (`toon_lighting.wesl`, `fn fragment`):
-- **Colour.** `base_color` from the uniform × the base colour texture on UV0
-  (through `uv_transform`) whenever the mesh has UV0 — sampled
-  unconditionally, since a missing texture is bevy's white fallback.
-  Vertex colours, normal maps, emissive and metallic/roughness don't exist
-  on the material; the glTF conversion warns when it drops one (§5.4).
-- **Radiance.** White by default (the unlit view, or no UV1). Probe source:
-  `probe_radiance(world_pos, n)` (§6.2) with the facing normal. Lightmap
-  source: the lightmap on UV1.
-- **Output.** `base × toon_shade(radiance, curve)`.
-- Branches test the uniform directly, which WebGPU's uniformity rule
+Fragment logic (`toon_lighting.wesl`):
+- **Colour.** `base_color` × the base colour texture on UV0 through
+  `uv_transform`. Vertex colours, normal maps, emissive and
+  metallic/roughness don't exist on the material; the glTF conversion warns
+  once when it drops one (§5.4).
+- **Radiance.** Unlit → white. Probe source → `probe_radiance(world_pos, n)`
+  (§6.2). Lightmap source → `scene_baked_radiance` (in `bindings.wesl`):
+  the three maps combined with the time of day (§6.1); `baked = 0` → flat.
+- **Output.** `base × toon_shade(radiance, curve)`; the normal target gets
+  `facing * 0.5 + 0.5` with the instance's outline weight in the 2-bit alpha.
+- Branches test uniforms read into a `let`, which WebGPU's uniformity rule
   requires (§14).
 
 ### 5.2 `TerrainMaterial`
 
-`src/game/world/terrain/material.rs`. **Not drawn by `MaterialPlugin`** —
-terrain goes through our own scene pass since 2026-11-07
-(`src/game/gfx/scene_pass/`, `docs/SCENE_PASS_PLAN.md` Phase 1), and so does
-`ToonMaterial` (Phase 3: vertex `scene/toon_vertex.wesl`, skinning from bevy's
-`SkinUniforms` buffer bound at group 0 binding 2). Terrain's stages: vertex
-`scene/terrain_vertex.wesl`, fragment `terrain_toon.wesl` (colour + the
-normal target). Both materials are bind group **1**, not 3.
+`src/game/world/terrain/material.rs`. Vertex `scene/terrain_vertex.wesl`
+(instance transform, UV1 lightmap coordinates, skirt normals flipped to
+straight down), fragment `terrain_toon.wesl` (painted colour × the same baked
+shading and toon curve, plus the world normal into the normal target). Back
+faces culled — terrain is never double-sided.
 
 | Binding | What |
 |---------|------|
-| 100/101 | `layers`: the palette's patterns as one `2d_array` (`paint::build_palette_array`, repeat, trilinear), shared by every chunk |
-| 102/103 | the chunk's `lightmap` |
-| 104 | `TerrainShading { use_lightmap }` (note: `use_lightmap` = 1 is *lit*, the opposite polarity of `ToonShading::unlit`) |
+| 100/101 | `layers`: the palette's full-colour textures as one `2d_array` (`paint::build_palette_array`, repeat, trilinear), shared by every chunk |
+| 102/103 | the chunk's radiance `lightmap` |
+| 104 | `TerrainShading { use_lightmap, debug, baked, _pad }` (note: `use_lightmap` = 1 is *lit*, the opposite polarity of `ToonShading::unlit`; `debug` = the View ▸ paint debug views) |
 | 105 | `paint`: the chunk's paint map (`Rgba8Unorm`, texel = tile, `textureLoad` only — no sampler) |
 | 106 | `TerrainPaletteGpu { layer_count, layers: [tint+strength, 1/tiling+no_tile+profile+param, redirect; 32] }` |
+| 107 | the chunk's `sun_map` (`2d_array`, half resolution, 2 interval slots) |
+| 108 | the chunk's `indirect` (`2d_array`, quarter resolution) |
 
-- **Painted layers** (`docs/TERRAIN_PAINTING_PLAN.md`, since 2026-11-10).
+- **Painted layers** (`docs/archive/TERRAIN_PAINTING_PLAN.md`, since 2026-11-10).
   A tile's paint sample is base id / overlay id / blend / flags. The shader
   loads the four tiles around the pixel (UV1 × (dims − 1) is the tile-space
   position); if all four share a layer pair it blends two layer colours by
@@ -244,39 +267,38 @@ normal target). Both materials are bind group **1**, not 3.
   2–8 bands), each resolved over ~one pixel from `fwidth` of the
   interpolated blend taken at the top of `fragment`. Ids pass through the
   slot's `redirect` so a removed layer shows its fallback.
-  A layer's colour is its linear tint pulled towards near-black where its
-  greyscale pattern is dark (`smoothstep(0.05, 0.45, 1 − r) × strength`),
-  the pattern sampled at `world.xz / tiling` — through the *stochastic
-  no-tile* blend (four randomly offset lattice cells, smoothstep weights)
-  when the layer asks for it. Every tap is `textureSampleGrad` with the
+  A layer's colour is `tint × mix(white, texture, strength)` — a
+  full-colour texture times an optional tint (since 2026-11-17; it was a
+  greyscale darkening pattern before) — sampled at `world.xz / tiling`,
+  through the *stochastic no-tile* blend (four randomly offset lattice
+  cells, smoothstep weights) when the layer asks for it. Every tap is `textureSampleGrad` with the
   world-xz gradients taken once at the top of `fragment`: the branches are
   all paint-dependent and therefore non-uniform, which Tint would reject
   for implicit-LOD sampling (`tools/tint-check.mjs` passes both variants).
   Back faces culled — terrain is never double-sided.
-- **Lightmap.** Sampled on UV1, which is a planar 0–1 mapping across the chunk.
+- **Lighting.** The three baked maps on UV1 (a planar 0–1 mapping across
+  the chunk), combined with the time of day exactly as for toon (§6.1).
 - **Toon curve.** Identical to the toon shader's. The block is duplicated
   verbatim and `toon_curve_matches_the_shaders` holds both copies and the
   Rust mirror together.
 
-The vertex shader flips **skirt** normals (zero-length in the mesh) to
-straight down. The prepass uses Bevy's vertex shader, which doesn't do this
-(§17).
-
 Each chunk gets its own clone of the base material, carrying its own
-lightmap (`bootstrap.rs:242-253`).
+lightmaps and paint map, so every chunk is its own draw.
 
 ### 5.3 `SkyDomeMaterial`
 
 `src/game/world/sky.rs`, `sky_dome.wesl`.
-- **Mesh.** A plain `Material` on a 900 m UV sphere (32×16).
-- **Pipeline.** `cull_mode: None`, depth write off, forward.
-- **Position.** Follows the camera's translation every frame.
+- **Mesh.** A 900 m UV sphere (32×16) that follows the camera's translation.
+- **Pipeline.** Scene pass, `SceneLayer::Background`: no culling, depth test
+  but **no depth write and no normal write**, drawn after the opaque layer
+  (so it is depth-rejected behind terrain instead of shaded and overdrawn).
+  Writing no depth is what keeps fog and god rays off it.
 - **Shader.** A gradient from `horizon` to `zenith` (`pow(dir.y, 0.6)`), a
-  sun disc (`smoothstep(0.9990, 0.9996, ·)`) plus a `pow(·,16)` halo, and
-  blends to `ground` below the horizon.
+  sun disc plus a halo, blending to `ground` below the horizon.
 - **Colours.** `SkyColors::from_environment` derives them from the ambient,
-  the sun and `1/white`. LIGHTING.md §6.1 flags those gains as a guess
-  that hasn't been checked by eye.
+  the sun at the current time of day and `1/white`, re-derived when the
+  environment or `TimeOfDay` changes. LIGHTING.md §6.1 flags those gains as a
+  guess at a look.
 
 ### 5.4 glTF → toon conversion
 
@@ -294,9 +316,9 @@ lightmap (`bootstrap.rs:242-253`).
   mesh's `GltfSurface` replaced by a `ToonMaterial` built with
   `with_surface_of`: colour, base colour texture, `uv_transform` and
   sidedness (`cull_mode: None` → double-sided) survive. Anything visible
-  that doesn't — normal maps, emissive, transparency, unlit, a base colour on
+  that doesn't — normal maps, emissive, `MASK` alpha, unlit, a base colour on
   UV1 (`dropped_gltf_features`) — is logged as a warning once per source
-  material. No asset in the repo uses any of those today.
+  material. `BLEND` alpha survives as `alpha_blend` (§5.1).
 - **Source.** `DynamicLit` on the root picks the probe source; otherwise it
   is the lightmap source.
 - **Sharing.**
@@ -309,28 +331,34 @@ lightmap (`bootstrap.rs:242-253`).
 
 | Who | Markers |
 |-----|---------|
-| Placed mesh objects | `ConvertToToon` + `NeedsObjectLightmaps` (`objects.rs:921-922`) |
-| Player (`meshes/character/…`) | `ConvertToToon` + `DynamicLit` + `BlobShadow` (`simulation.rs:44-51`) |
-| cafe-sim furniture | `ConvertToToon` + `DynamicLit` (`plugins/cafe-sim/src/placement.rs:330`) |
+| Placed mesh objects | `ConvertToToon` + `NeedsObjectLightmaps` (`objects.rs`) |
+| Player (`meshes/character/…`) | `ConvertToToon` + `DynamicLit` + `BlobShadow` (`simulation.rs`) |
+| cafe-sim furniture | `ConvertToToon` + `DynamicLit` (`plugins/cafe-sim/src/placement.rs`) |
 | Some plugin pieces | hand-built probe-source `ToonMaterial`s (`cafe-sim/src/shading.rs`, `example2`) |
 
-### 5.5 What stays on `StandardMaterial`
+### 5.5 `UnlitMaterial` (translucent overlays)
 
-These are the only things the runtime `BakedSun` directional light and
-`GlobalAmbientLight` affect (§6.4):
-- Placement preview: translucent grey, `AlphaMode::Blend`, via `PendingMaterial`.
-- Terrain brush disc: unlit, blended.
-- The sun debug cone.
-- Editor thumbnails: lit by their rig's own light, not the world's.
-- Blob shadow discs: unlit, blended.
-- cafe-sim's `PaintShading::Pbr` tints.
+`crates/engine-api/src/unlit_material.rs`, `unlit.wesl`. `StandardMaterial`
+doesn't exist in the app any more; everything drawn *over* the world uses
+this instead: base colour × an optional texture, alpha-blended, in the scene
+pass's transparent layer (depth test, no depth or normal write, back to front
+per draw).
+
+| Binding | What |
+|---------|------|
+| 0 | `UnlitUniform { base_color }` |
+| 1/2 | optional texture + sampler |
+
+Users: the placement ghost (via `PendingMaterial`), the terrain brush disc,
+blob shadows, cafe-sim's placement ghost. The opaque flat colour (sun debug
+cone, cafe-sim's shop swatches) is a `ToonMaterial` with `shading.unlit = 1`.
 
 ### 5.6 Blob shadows
 
 `src/game/blob_shadow.rs`.
 - **The disc.** A `BlobShadow { radius, fade_height }` on a root gets a
-  separate, unparented disc: a shared unit circle with a shared unlit
-  blended material, black at 0.55 alpha, through a 64² radial falloff
+  separate, unparented disc: a shared unit circle with a shared
+  `UnlitMaterial`, black at 0.55 alpha, through a 64² radial falloff
   texture with a linear sampler.
 - **Placement.** Each frame an avian ray is cast down from the caster
   (lifted 0.3 m, reach 40 m, excluding the caster's own hierarchy). The
@@ -346,19 +374,32 @@ These are the only things the runtime `BakedSun` directional light and
 [`LIGHTING.md`](LIGHTING.md) is the reference. This is the runtime half in
 brief.
 
-### 6.1 Static surfaces: lightmaps
-- **Terrain.** One EXR per chunk (`Rgba16Float`, outgoing radiance in
-  *lightmap units*, 1.0 = full base colour — RGB without the direct sun, the
-  sun term `ndotl × visibility` in alpha, which the shader multiplies by the
-  scene uniform's `sun_rgb` and `ndotl` against its `sun_dir`; lightmaps v15 — since v16 three maps, `baking/baked.rs`,
-  `docs/LIGHTING.md` §1), decoded
-  in the chunk's meshing task.
-- **Objects.** One EXR per toon sub-mesh, on UV2 that `uv_unwrap` generates:
-  every triangle gets its own atlas cell, and the shared mesh asset is
-  mutated once (`LightmapUvCache`).
-- **Sampler.** Always an explicit **linear** sampler (`into_image`). The
-  app default is nearest, which would staircase every band edge.
-- **Unbaked.** An unbaked surface binds a 1×1 white texel and renders fully lit.
+### 6.1 Static surfaces: three baked maps
+
+Since lightmaps v16 (`src/game/world/baking/baked.rs`, LIGHTING.md §1) every
+baked surface has one multi-layer half-float EXR holding:
+
+| Map | Layers | Terrain res | Object res | Contents |
+|-----|--------|-------------|------------|----------|
+| radiance | 1 | full | atlas | placed lights' direct light (lights are always on) |
+| sun map | slots | ½, 2 slots | atlas, 4 slots | per texel, the `(on, off)` day fractions during which it sees the sun |
+| indirect | 3 | ¼ | atlas | AO and bounce by source: lights, sky, sun at the three key times (stored as their mean + two ratios) |
+
+At runtime (`scene_baked_radiance`; `baked::resolve` is the CPU mirror):
+`lights + lights_bounce + ambient·sky(t)·ao + sky(t)·sky_bounce +
+daylight(t)·Σ w_k(t)·sun_bounce_k + sun_rgb(t)·ndotl·visible(t)`, where
+`visible(t)` tests `t` against the texel's intervals with the edge
+antialiased by `fwidth`.
+
+- **Terrain:** one EXR per chunk, decoded in the chunk's meshing task.
+  ~11 MB of VRAM per baked chunk.
+- **Objects:** one EXR per toon sub-mesh, on a UV2 set `uv_unwrap` generates
+  (every triangle its own atlas cell; the shared mesh asset is mutated once,
+  `LightmapUvCache`).
+- **Sampler.** Always an explicit **linear** sampler. The app default is
+  nearest, which would staircase every band edge.
+- **Unbaked.** The radiance binding is a 1×1 white texel and `baked = 0`, so
+  the surface renders flat (fully lit).
 
 ### 6.2 Moving things: the probe volume
 - **What it stores.** Irradiance on a world lattice of **1 m** cells
@@ -367,13 +408,15 @@ brief.
   ±96 m × ±24 m around `WorldFocus`). They are **toroidal**: cell `i` lives
   at texel `i mod dims`, and the repeat sampler does the wrapping, so the
   shader needs no origin.
-- **What a texel holds.** `c0.rgb` is the constant term and `c0.a` the
-  sun's visibility; `c1`–`c3` are the linear-basis L1 terms.
+- **What a texel holds.** 16 half floats per cell across the four
+  textures: the constant and linear-basis L1 terms of the sky/bounce/lamp
+  light, the sun's lit `(on, off)` interval along the day, and two daylight
+  shares of the L1 part (`ProbeSh::eval_at`, probes v15).
 - **The read** (`toon_lighting.wesl`):
   - A **cubic B-spline**, as 8 hardware-trilinear taps per texture, 32 in all.
   - The L1 is read non-linearly: linear below `|c|/c0 = ½`, an isotropic
     + `q³` lobe above 1, blended in between, so it is never negative.
-  - Then `+ sun_rgb × visibility × max(n·sun, 0)`.
+  - Then `+ sun_rgb(t) × visible(t) × max(n·sun, 0)`.
 - **Filled incrementally** (`src/game/world/probe_volume.rs`). When the
   window moves, only the newly exposed slab is enqueued; a chunk arriving
   enqueues its own cells; an environment change enqueues everything.
@@ -387,18 +430,22 @@ through `^gamma` and spread over `[floor, 1]`. Band boundaries are
 antialiased with `fwidth`, and hue is preserved. It is per world
 (`EnvironmentData::toon_curve`) and edited in the inspector → Shading.
 `ToonLook` (`gfx/toon_material.rs`) is the one path from the environment
-into every toon and terrain uniform, re-applied when `TerrainWorld`
-changes.
+and `TimeOfDay` to the GPU: it is extracted every frame into the scene
+uniform (§5.0), so no material is touched by an environment edit.
 
-### 6.4 Real lights that exist
-- **`BakedSun`.** A `DirectionalLight` with shadows off, illuminance
-  = `sun_intensity × 10 000`.
-- **`GlobalAmbientLight`.** Brightness = `ambient_intensity × 320`.
+### 6.4 Time of day, and the lights that don't exist
 
-Both follow the environment (`src/game/world/mod.rs:116-163`) and reach
-**only** the `StandardMaterial` meshes in §5.5. Placed point and spot lights
-are bake inputs only: no Bevy light component is ever spawned for them.
-There are no shadow maps and no clustered lights.
+`TimeOfDay { t }` (engine-api; 0 sunrise, 0.5 noon, 1 sunset) picks a point
+on the world's `SunArc`, which is derived from the authored sun as its noon.
+The engine never advances it: the inspector's Sun section has a preview
+slider and gameplay plugins are meant to drive it. `ToonLook` and
+`SkyColors` follow it.
+
+**There are no Bevy lights in the app** (since 2026-11-08). `BakedSun` is a
+bare `Transform` the bake reads its direction from; the ambient lives in
+`EnvironmentData` and reaches the shaders through the scene uniform. Placed
+point and spot lights are bake inputs only: no Bevy light component is ever
+spawned for them. No shadow maps, no clustered lights.
 
 ---
 
@@ -415,13 +462,13 @@ There are no shadow maps and no clustered lights.
 - **Attributes.** POSITION, NORMAL (central differences), UV0 (all zero,
   only there to satisfy `VERTEX_UVS_A`), UV1 (planar 0–1 for the lightmap).
 - **LOD switching** (`terrain/lod.rs`):
-  - Swaps the `Mesh3d` handle by camera distance to the chunk's AABB centre,
-    with thresholds of 500 / 1000 / 2500 m.
+  - Swaps the `Mesh3d` handle by camera distance to the chunk's AABB centre.
   - Coarsening happens at the threshold; refining happens below 0.9× it.
   - At most one step per check, and it only re-checks after 15 m of camera
     movement.
-  - The 4th constant (4000 m) is never read.
-  - In practice most chunks stay at LOD0 (§17).
+  - The distances are a user setting (`TerrainLodSettings`, saved in
+    `editor_settings.json`), default `[500, 1000, 2500]` m.
+  - In practice most chunks stay at LOD0 (`REVIEW_PERFORMANCE.md` P1).
 
 ### 7.2 Placed objects
 - Each is a glTF scene (`WorldAssetRoot`), converted to toon (§5.4), with an
@@ -432,8 +479,10 @@ There are no shadow maps and no clustered lights.
 ### 7.3 The player
 - The `meshes/character/` glTF, kinematic, toon + probe-lit, with a 0.54 m
   blob shadow.
-- Skinning goes through Bevy's default mesh vertex path (the toon material
-  doesn't override the vertex shader).
+- Skinning is ours: `scene_pass/skin.rs` writes joint × inverse-bind-pose
+  matrices for every visible `SkinnedMesh` into bind group 0 binding 2 each
+  frame, and the toon pipeline picks the `SKINNED` vertex variant from the
+  mesh layout.
 - An `AnimationGraph` with Idle / Jump / Run, 200 ms blends
   (`src/game/animation.rs`).
 - Hidden in first person, shown in third (`camera_follow`).
@@ -501,13 +550,15 @@ maps, skybox, and shadow maps. `bevy_anti_alias`, `bevy_post_process` and
 | Selection / hover boxes, placement preview outline, brush ring, cafe grid | default `Gizmos` group |
 | Light markers | `LightGizmos` group; spheres for point lights, line + circle for spot lights; F8 / View ▸ Light gizmos |
 | Collision shapes | avian `PhysicsGizmos` (green, colliders only; the terrain heightfield is excluded with `DebugRender::none()`); Shift+P / View ▸ Collision shapes |
-| Placement preview | the real glTF, translucent `StandardMaterial` (§5.5) |
+| Placement preview | the real glTF, translucent `UnlitMaterial` (§5.5) |
 | Brush disc | blended unlit disc on the terrain |
 | Asset thumbnails | the offscreen rig on layer 7: renders until a readback shows the subject (CLAUDE.md, *Assets Browser*) |
 
-Gizmo groups render on layer 0 through the gameplay camera, so they pass
-through the edge pass like everything else. They aren't in the
-prepass, so they never get outlines.
+Gizmos are drawn by our own line renderer (`scene_pass/gizmos.rs`: Bevy's
+line shader copied verbatim, bound against bind group 0; solid / dotted /
+dashed, depth bias, render layers; no line joints, no retained `Gizmo`).
+They render on layer 0 through the gameplay camera after the scene pass's
+depth copy, so they never get outlines.
 
 ---
 
@@ -519,7 +570,7 @@ checkboxes.
 
 | Key | Effect | Applied by |
 |-----|--------|-----------|
-| Shift+L | baked lighting ↔ flat unlit (`ToonShading.unlit`, `TerrainShading.use_lightmap`) | `sync_lightmap_mode`, on `UserSettings` change |
+| Shift+L | baked lighting ↔ flat unlit (`ToonShading.unlit`, `TerrainShading.use_lightmap`) | `sync_lightmap_mode`, on any `UserSettings` change (see `REVIEW_BUGS.md` B4) |
 | F2 | edge pass on/off | `sync_edge_detection_settings` |
 | Shift+P | collision shapes | `sync_physics_debug` |
 | F8 | light markers | `toggle_light_gizmos` (the gizmo config directly) |
@@ -538,14 +589,17 @@ Fog and god rays have no keybind; they are checkboxes in the inspector
 
 1. **Trigger.** Shift+B, the Bake button or File ▸ Bake send a
    `BakeMessage`. The region defaults to 3×3 chunks round `WorldFocus`.
-2. **Shared inputs.** One `TriangleBvh` over the static occluders (placed
-   objects and `RigidBody::Static` ancestry, minus `DynamicLit`). The sun
-   direction comes from `BakedSun`, and every loaded placed light is collected.
-3. **Terrain.** GPU compute (`lightmap_bake.wgsl`) when `GpuBakeSupported`.
+2. **Shared inputs.** One `TriangleBvh` over the static, opaque occluders
+   (placed objects and `RigidBody::Static` ancestry, minus `DynamicLit` and
+   `alpha_blend` glass). The sun direction comes from `BakedSun` (the noon
+   sun), and every loaded placed light is collected.
+3. **Terrain.** GPU compute (`lightmap_bake.wgsl`, three passes per chunk —
+   radiance, sun sweep, indirect) when `GpuBakeSupported`.
    That is a runtime flag set at `RenderStartup` from compute support plus
    a workgroup-storage canary, so it works on native and on WebGPU alike.
    Otherwise the CPU path runs, synchronously in `Update`, using rayon.
-4. **Probes.** One `AsyncComputeTaskPool` task per chunk.
+4. **Probes.** One `AsyncComputeTaskPool` task that bakes and writes each
+   chunk's grid in turn, yielding between chunks on the web.
 5. **Objects.** Jobs are collected on the main thread, then an async task
    rasterises them into the UV2 atlas, shades (rayon), blurs, dilates and
    writes the EXR.
@@ -609,7 +663,7 @@ All are WESL except the compute bake.
 
 | File | Stage | Used by | Tested by |
 |------|-------|---------|-----------|
-| `scene/mesh_io.wesl` | module | scene-pass varyings (toon + sky) | `shader_check` (via its importers) |
+| `scene/mesh_io.wesl` | module | scene-pass varyings (toon, sky, unlit) | `shader_check` (via its importers) |
 | `scene/mesh_vertex.wesl` | vertex | `ToonMaterial`, `SkyDomeMaterial`, `UnlitMaterial`; `SKINNED` variant | `shader_check` (every variant) |
 | `toon_lighting.wesl` | fragment (colour + normal target) | `ToonMaterial` | `toon_curve_matches_the_shaders` (curve block); `the_normal_target_gets_the_facing_normal`; `shader_check` (every variant, with and without `SCENE_NORMAL_TARGET`) |
 | `scene/bindings.wesl` | module | scene pass (view + instance bind group) | `shader_check` (via its importers) |
@@ -617,6 +671,9 @@ All are WESL except the compute bake.
 | `scene/terrain_vertex.wesl` | vertex | `TerrainMaterial` | `shader_check` |
 | `terrain_toon.wesl` | fragment (colour + normal target) | `TerrainMaterial` | `toon_curve_matches_the_shaders`; `shader_check` |
 | `sky_dome.wesl` | fragment | `SkyDomeMaterial` (scene pass, background layer) | `shader_check` |
+| `unlit.wesl` | fragment | `UnlitMaterial` (scene pass, transparent layer) | `shader_check` (every variant) |
+| `gizmos/lines.wesl` | vertex + fragment | `scene_pass::gizmos` (Bevy's line shader, verbatim) | — |
+| `atmosphere_post.wesl` | fragment (Bevy fullscreen vertex) | `AtmospherePlugin` | uniform layout + the fog closed form in Rust (`atmosphere.rs` tests) |
 | `edge_detection_post.wesl` | fragment (Bevy fullscreen vertex) | `EdgeDetectionPlugin` | naga validation via import substitution; uniform size; plane/step geometry (`post_process.rs` tests) |
 | `lightmap_bake.wgsl` | compute 16×16 | GPU terrain bake | naga validation, uniform size, f16 packing (`gpu.rs` tests) |
 
@@ -644,9 +701,9 @@ Mac ([`WEB_PROFILING.md`](WEB_PROFILING.md)).
 | Probe volume, old full rebuild | 47–101 ms per rebuild on web (the walking stutter) |
 | Probe volume, incremental fill | ≤ 4.7 ms max / 0.9 ms p95 per frame on web; native: full window 12.8 ms, one chunk 1.4 ms, one-cell step 0.15 ms |
 | Probe volume memory | 56.6 MB GPU (4 × 14.2 MB); probe file about 2.9–3.4 MB per chunk; a full 81-chunk ring about 230 MB in `ProbeStore` |
-| Terrain EXR | about 2.5 MB per chunk |
 | Load-time hitches on web, no span | OPFS chunk futures (frames of 327–600 ms), trimesh collider build in `FixedMain` (106 ms), `apply_object_lightmaps` (71 ms), first `extract_render_asset<RenderMesh>` (62 ms), first egui pass (267 ms) |
-| CPU terrain bake | sun 329 / AO 3347 / bounce 2829 ns per texel; a 3×3 region about 1.6 s single-threaded after the two-pass split (was about 61 s) |
+| Terrain EXR / VRAM | about 11 MB of VRAM per baked chunk since lightmaps v16 (was 8) |
+| CPU terrain bake | sun 329 / AO 3347 / bounce 2829 ns per texel; a 3×3 region about 1.6 s single-threaded after the two-pass split (was about 61 s), before the sun sweep added ~35 shadow rays per half-res texel |
 | Object bake (cafe) | shading about 0.46 s of about 0.6 s |
 
 `Time<Virtual>::set_max_delta(50 ms)` caps fixed-step catch-up after a hitch.
@@ -665,71 +722,39 @@ pinned to the display. `docs/PERFORMANCE.md`.
 
 ## 17. Things that don't do what they look like
 
-Each item was read from the code; none was observed on screen.
+Each item was read from the code; none was observed on screen. Re-checked
+2026-12-10; open items are tracked in `REVIEW_BUGS.md` /
+`REVIEW_PERFORMANCE.md`.
 
-1. ~~Volumetric fog is a no-op.~~ **Fixed 2026-11-04**: removed from the
-   camera, along with `DistanceFog` (§9).
-2. ~~Distance fog doesn't touch the world.~~ **Fixed 2026-11-04**: fog is
-   our own post-process now and reaches everything that wrote depth
-   (`docs/ATMOSPHERE.md`).
-3. ~~`outline.rs` is inert.~~ **Fixed 2026-11-04**: the module, its
-   `GfxSet::Running` system, the Shift+O binding and `UserSettings
-   .outline_visible` are deleted (engine-api ABI 13). The screen-space edge
-   pass is the only outline.
-4. **Shift+L doesn't reach new toon materials.** `sync_lightmap_mode` runs
-   only when `UserSettings` changes, and `ToonShading::new` starts lit. An
-   object that streams in or converts while the unlit view is on renders
-   lit until the next toggle. Terrain is fine, because each chunk clones the
-   base material, which the toggle *did* update.
-5. **Terrain LOD > 0 is nearly unused.** Coarsening starts at 500 m, but the
-   load ring's corner is about 400 m away and unloading starts past
-   ~6.5 chunks (about 586 m diagonally). So only chunks lingering near the
-   unload edge ever drop a level.
-6. ~~**Skirt normals in the prepass.**~~ Fixed 2026-11-07: the scene pass
-   uses one vertex shader for both passes, so the skirt fix-up
-   (`scene/terrain_vertex.wesl`) applies to the prepass too.
-7. **The blob shadow doesn't check its caster's visibility.** The player's
-   disc stays under the camera in first person, where the player mesh is
-   hidden.
-8. **cafe-sim's thumbnail cameras use the default `TonyMcMapface`**, and
-   `tonemapping_luts` isn't compiled in. Bevy logs an error when it
-   specialises that method without the LUTs. Whether these LDR cameras hit
-   that path is unconfirmed.
-9. ~~**The gameplay image is a fixed 1920×1080 with a nearest sampler**,
-   stretched to the window.~~ **Fixed 2026-11-17**: the target is the
-   window's physical size with a linear sampler (§4).
-10. **The depth prepass is read by the outline and atmosphere passes
-    only** — the toon shaders never sample depth. Turning both off skips
-    both passes but still pays for the prepass itself.
-
----
+1. ~~Volumetric fog is a no-op.~~ Fixed 2026-11-04 (removed).
+2. ~~Distance fog doesn't touch the world.~~ Fixed 2026-11-04: our own
+   post-process (`docs/ATMOSPHERE.md`).
+3. ~~`outline.rs` is inert.~~ Fixed 2026-11-04 (deleted, ABI 13).
+4. **Shift+L doesn't reach new toon materials, and overwrites deliberately
+   unlit ones.** Still open — `REVIEW_BUGS.md` B4.
+5. **Terrain LOD > 0 is nearly unused** at the default distances. Still
+   open — `REVIEW_PERFORMANCE.md` P1.
+6. ~~Skirt normals in the prepass.~~ Fixed 2026-11-07.
+7. **The blob shadow doesn't check its caster's visibility.** Still open —
+   `REVIEW_BUGS.md` B8.
+8. ~~cafe-sim's thumbnail cameras use `TonyMcMapface` without LUTs.~~ Fixed:
+   both thumbnail rigs use `Tonemapping::Linear`.
+9. ~~The gameplay image is a fixed 1920×1080 with a nearest sampler.~~ Fixed
+   2026-11-17 (§4).
+10. ~~The depth prepass is paid even with both post passes off.~~ Superseded
+    2026-11-08: there is no separate prepass; the scene pass writes depth
+    once and copies it.
+11. **`DepthPrepass` / `NormalPrepass` on the camera don't mean Bevy's
+    prepass runs.** They make Bevy *create* `ViewPrepassTextures` (the depth
+    copy destination and the normal target); the scene pass writes them, and
+    Bevy's own prepass is suppressed (§2).
 
 ## 18. Stale docs and comments
 
-**Docs**
-- **`RENDER_GRAPH.md`, `BEVY_RENDER_GRAPH_NODES.md`.** Written for Bevy
-  0.17's render graph (`ViewNode`, `add_render_graph_edges`, `Node3d`
-  labels), all removed in 0.19. They cite paths that moved and a lighting
-  model (runtime shadows, clustered lights, Reinhard) that no longer exists.
-  Each now carries a banner pointing here.
-- **`LIGHTING.md`.**
-  - §2.3 and §6.2 still describe the probe volume as a full rebuild.
-  - §2 orders the bake objects-then-probes; the code runs probes first.
-- **`DYNAMIC_LIGHTING_PLAN.md` §8–§9.** Gives the 2 m lattice, 128×24×128
-  dims, the linear L1 read, the `0.5·ambient` scenery hit and the
-  half-second rebuild cadence. All superseded.
-- **`CLAUDE.md`, Rendering.** "Lightmaps baked via GPU compute (native) or
-  CPU raycast (WASM)" contradicts its own platform table (GPU on WebGPU
-  too), and `dilate_passes_for_atlas` no longer exists.
+Docs were reorganised on 2026-12-10: finished plans moved to `docs/archive/`
+(with a README saying which parts are history), the obsolete Bevy 0.17
+render-graph guides and `GRAPHICS_OVERVIEW.md` were deleted (the latter is
+superseded by `ENGINE_GUIDE.md` §7), and this file was brought up to date.
 
-**Code comments**
-
-| Where | Says | Actually |
-|-------|------|----------|
-| `world/mod.rs:119-121` | "the player character" uses `StandardMaterial` | the player is toon + probe-lit |
-| `gfx/toon_material.rs:91` | terrain uses "one shared handle" | one per chunk |
-| `toon_lighting.wesl:206` | "2 m cell" | 1 m |
-| `engine-api toon_material.rs:256-258` | the CPU keeps copies of the volume (~170 MB) | images are render-world only, no CPU copy |
-| `terrain_toon.wesl:194` | "terrain has no UV0" | it has an all-zero UV0 |
-| `baking/gpu.rs:27` | `BakeComputeNode` render-graph node | a `RenderGraph`-schedule system |
-| `baking/gpu.rs:359` | "only on non-wasm targets" | called unconditionally |
+Remaining stale **code comments** are listed in `REVIEW_BUGS.md` ("Stale
+comments in code").

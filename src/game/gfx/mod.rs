@@ -96,7 +96,7 @@ impl Plugin for GfxPlugin {
         );
 
         // Toon and terrain materials draw through our own scene pass, not
-        // `MaterialPlugin` (docs/SCENE_PASS_PLAN.md). The plugin registers the
+        // `MaterialPlugin` (docs/archive/SCENE_PASS_PLAN.md). The plugin registers the
         // asset types itself.
         app.add_plugins(scene_pass::ScenePassPlugin);
         app.add_plugins(EdgeDetectionPlugin);

@@ -280,7 +280,7 @@ at the border.
   toon curve (`world.meta` v7 plus a legacy reader).
 - ~~**Terrain skirts** have zero-length normals in the mesh.~~ Fixed
   2026-11-07. Terrain draws through our own scene pass now
-  (`docs/SCENE_PASS_PLAN.md` Phase 1) and both of its passes share one vertex
+  (`docs/archive/SCENE_PASS_PLAN.md` Phase 1) and both of its passes share one vertex
   shader, so the skirt fix-up reaches the prepass. Nothing can hand the
   normal test a normalised zero vector any more.
 - **Thickness above 1** skips pixels between taps rather than dilating the

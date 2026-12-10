@@ -687,7 +687,7 @@ so the viewport folds it back into the vertical axis.
 
 ### Since then
 
-Undo/redo landed 2026-10-28 (`docs/UNDO_REDO_PLAN.md`): record-based,
+Undo/redo landed 2026-10-28 (`docs/archive/UNDO_REDO_PLAN.md`): record-based,
 hooked at `commit_placed_edits` and the other choke points, per-world
 stacks, a History dock tab.
 

@@ -112,7 +112,7 @@ pub struct SkyDomeMaterial {
 }
 
 /// The dome is **not** drawn by `MaterialPlugin`: our scene pass owns it
-/// (`gfx::scene_pass`, `docs/SCENE_PASS_PLAN.md` Phase 4), in the
+/// (`gfx::scene_pass`, `docs/archive/SCENE_PASS_PLAN.md` Phase 4), in the
 /// *background* layer — drawn after the opaque geometry, writing no depth,
 /// and with no prepass variant, which is what keeps fog and god rays off the
 /// sky. Culling off (the camera is inside the sphere) and the depth-write
