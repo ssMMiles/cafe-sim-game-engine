@@ -10,9 +10,17 @@ use crate::game::world::objects::PlacedObjectRegistry;
 use crate::game::world::streaming::StreamingState;
 use engine_api::{
     BlobShadow, CharacterState, DefaultToonLightmap, GameEntity, ProbeVolumeImages,
-    SimulationConfig, ToonMaterial,
+    SimulationConfig, ToonMaterial, ToonSource,
 };
 pub use engine_api::{Player, PlayerCollider};
+
+/// The player's glTF, with Idle / Jump / Run as animations 0 / 1 / 2 (read by
+/// `animation.rs`). `None` until the game's own character exists: the player
+/// is then a capsule matching its collider, in [`PLACEHOLDER_COLOR`].
+pub const PLAYER_MODEL: Option<&str> = None;
+
+/// The placeholder capsule's colour (warm cream, the house palette's).
+const PLACEHOLDER_COLOR: Color = Color::srgb(0.93, 0.86, 0.74);
 
 pub fn setup(
     mut commands: Commands,
@@ -35,8 +43,6 @@ pub fn setup(
         cursor_options.visible = false;
     }
 
-    let mr_windmill: Handle<WorldAsset> = asset_server.load("meshes/character/robotv2.gltf#Scene0");
-
     // Capsule length = cylindrical portion only (total height - 2 * radius)
     let capsule_cylinder_height = CHAR_HEIGHT - 2.0 * CHAR_RADIUS;
     let player = commands
@@ -47,16 +53,34 @@ pub fn setup(
             Transform::default(),
             GlobalTransform::default(),
             Visibility::Inherited,
-            WorldAssetRoot(mr_windmill),
             RigidBody::Kinematic,
             // Shaded like the world around it — from the probe volume, since
             // it moves — with a blob for contact, the only shadow a moving
             // character casts.
-            ConvertToToon,
             DynamicLit,
             BlobShadow::with_radius(CHAR_RADIUS * 1.8),
         ))
         .id();
+
+    match PLAYER_MODEL {
+        Some(path) => {
+            let scene: Handle<WorldAsset> = asset_server.load(format!("{path}#Scene0"));
+            commands
+                .entity(player)
+                .insert((WorldAssetRoot(scene), ConvertToToon));
+        }
+        None => {
+            let material = toon_materials.add(
+                ToonMaterial::new(ToonSource::ProbeVolume, default_lightmap.0.clone(), &probes)
+                    .with_base_color(PLACEHOLDER_COLOR),
+            );
+            commands.entity(player).with_child((
+                Mesh3d(meshes.add(Capsule3d::new(CHAR_RADIUS, capsule_cylinder_height))),
+                MeshMaterial3d(material),
+                Transform::from_translation(Vec3::Y * CHAR_HEIGHT * 0.5),
+            ));
+        }
+    }
 
     // Offset the collider upward so its bottom aligns with the player's feet (entity origin).
     // avian centers the capsule at the child entity origin, so offset by half the total height.

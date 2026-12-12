@@ -310,7 +310,7 @@ lightmap (`bootstrap.rs:242-253`).
 | Who | Markers |
 |-----|---------|
 | Placed mesh objects | `ConvertToToon` + `NeedsObjectLightmaps` (`objects.rs:921-922`) |
-| Player (`meshes/character/…`) | `ConvertToToon` + `DynamicLit` + `BlobShadow` (`simulation.rs:44-51`) |
+| Player | `DynamicLit` + `BlobShadow`; `ConvertToToon` too once `PLAYER_MODEL` names a glTF (`simulation.rs`) |
 | cafe-sim furniture | `ConvertToToon` + `DynamicLit` (`plugins/cafe-sim/src/placement.rs:330`) |
 | Some plugin pieces | hand-built probe-source `ToonMaterial`s (`cafe-sim/src/shading.rs`, `example2`) |
 
@@ -430,8 +430,9 @@ There are no shadow maps and no clustered lights.
   editor gizmos (§10).
 
 ### 7.3 The player
-- The `meshes/character/` glTF, kinematic, toon + probe-lit, with a 0.54 m
-  blob shadow.
+- `simulation::PLAYER_MODEL` (a glTF), kinematic, toon + probe-lit, with a
+  0.54 m blob shadow. While it is `None` (no character yet) the player is a
+  probe-lit capsule matching the collider, and the animation graph is skipped.
 - Skinning goes through Bevy's default mesh vertex path (the toon material
   doesn't override the vertex shader).
 - An `AnimationGraph` with Idle / Jump / Run, 200 ms blends
