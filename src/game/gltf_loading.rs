@@ -742,7 +742,7 @@ mod tests {
         let scene: Handle<WorldAsset> = app
             .world()
             .resource::<AssetServer>()
-            .load("meshes/character/robotv2.gltf#Scene0");
+            .load("cafe-sim/meshes/Cafe.glb#Scene0");
         app.world_mut().spawn(WorldAssetRoot(scene));
 
         let mut surfaces = Vec::new();
@@ -756,7 +756,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        assert!(!surfaces.is_empty(), "the robot scene never spawned");
+        assert!(!surfaces.is_empty(), "the cafe scene never spawned");
 
         let materials = app.world().resource::<Assets<GltfMaterial>>();
         for surface in &surfaces {
@@ -769,7 +769,7 @@ mod tests {
             assert_ne!(
                 material.base_color,
                 Color::WHITE,
-                "the robot's materials are authored dark; white means the surface was lost"
+                "the cafe's materials are authored in colour; white means the surface was lost"
             );
         }
     }

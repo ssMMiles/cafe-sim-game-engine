@@ -5,7 +5,7 @@ use bevy::{gltf::GltfAssetLabel, prelude::*};
 use crate::settings::{MovementMode, UserSettings};
 
 use super::physics::CharacterState;
-use super::simulation::Player;
+use super::simulation::{PLAYER_MODEL, Player};
 
 const RUN_SPEED_THRESHOLD: f32 = 0.5;
 const TRANSITION_DURATION: Duration = Duration::from_millis(200);
@@ -36,17 +36,18 @@ pub fn setup_character_animations(
     mut graphs: ResMut<Assets<AnimationGraph>>,
     player_query: Query<Entity, With<Player>>,
 ) {
+    // The placeholder capsule has nothing to animate.
+    let Some(model) = PLAYER_MODEL else {
+        return;
+    };
     let Ok(player_entity) = player_query.single() else {
         return;
     };
 
-    // Animation indices in robotv2.gltf: 0=Idle, 1=Jump, 2=Run
-    let idle_clip =
-        asset_server.load(GltfAssetLabel::Animation(0).from_asset("meshes/character/robotv2.gltf"));
-    let jump_clip =
-        asset_server.load(GltfAssetLabel::Animation(1).from_asset("meshes/character/robotv2.gltf"));
-    let run_clip =
-        asset_server.load(GltfAssetLabel::Animation(2).from_asset("meshes/character/robotv2.gltf"));
+    // Animation indices in the player model: 0=Idle, 1=Jump, 2=Run
+    let idle_clip = asset_server.load(GltfAssetLabel::Animation(0).from_asset(model));
+    let jump_clip = asset_server.load(GltfAssetLabel::Animation(1).from_asset(model));
+    let run_clip = asset_server.load(GltfAssetLabel::Animation(2).from_asset(model));
 
     let mut graph = AnimationGraph::new();
     let idle_node = graph.add_clip(idle_clip, 1.0, graph.root);
