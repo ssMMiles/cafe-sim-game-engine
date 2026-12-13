@@ -305,7 +305,8 @@ def cube():
             nrm.append(n)
             uv.append((su, sv))
         a, b, c, d = base, base + 1, base + 2, base + 3
-        tri = [a, c, b, a, d, c] if np.dot(np.cross(u, v), n) > 0 else [a, b, c, a, c, d]
+        # Counter-clockwise seen from outside (glTF front faces).
+        tri = [a, b, c, a, c, d] if np.dot(np.cross(u, v), n) > 0 else [a, c, b, a, d, c]
         idx += tri
     return (np.array(pos, np.float32), np.array(nrm, np.float32),
             np.array(uv, np.float32), np.array(idx, np.uint16))
