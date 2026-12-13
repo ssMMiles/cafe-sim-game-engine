@@ -2,6 +2,7 @@ mesh|Bush|cafe-sim/meshes/Bush.glb#Scene0
 mesh|Bush_Flower|cafe-sim/meshes/Bush_Flower.glb#Scene0
 mesh|Bush_Tall|cafe-sim/meshes/Bush_Tall.glb#Scene0
 mesh|Cafe|cafe-sim/meshes/Cafe.glb#Scene0
+mesh|Cafe_Textured|cafe-sim/meshes/Cafe_Textured.glb#Scene0
 mesh|Flower_Bed|cafe-sim/meshes/Flower_Bed.glb#Scene0
 mesh|Grass_Clump|cafe-sim/meshes/Grass_Clump.glb#Scene0
 mesh|Hedge|cafe-sim/meshes/Hedge.glb#Scene0
@@ -10,12 +11,17 @@ mesh|Plant_Small|cafe-sim/meshes/Plant_Small.glb#Scene0
 mesh|Planter_Box|cafe-sim/meshes/Planter_Box.glb#Scene0
 mesh|Rock_Bush|cafe-sim/meshes/Rock_Bush.glb#Scene0
 mesh|Tabletop|cafe-sim/meshes/Tabletop.glb#Scene0
+mesh|Texture_Swatches|cafe-sim/meshes/Texture_Swatches.glb#Scene0
 mesh|Tree_Autumn|cafe-sim/meshes/Tree_Autumn.glb#Scene0
 mesh|Tree_Cherry|cafe-sim/meshes/Tree_Cherry.glb#Scene0
 mesh|Tree_Pine|cafe-sim/meshes/Tree_Pine.glb#Scene0
 mesh|Tree_Round|cafe-sim/meshes/Tree_Round.glb#Scene0
 mesh|Tree_Slim|cafe-sim/meshes/Tree_Slim.glb#Scene0
 texture|brick-wall|cafe-sim/textures/brick-wall.png
+texture|fabric|cafe-sim/textures/detail/fabric.png
+texture|metal|cafe-sim/textures/detail/metal.png
+texture|plaster|cafe-sim/textures/detail/plaster.png
+texture|wood|cafe-sim/textures/detail/wood.png
 mesh|rock|meshes/rock/bigrock.gltf#Scene0
 mesh|table|meshes/table/result.gltf#Scene0
 mesh|table2|meshes/table2/table.gltf#Scene0
