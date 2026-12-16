@@ -16,7 +16,7 @@ What it prints, for the presenting window:
     exceed wall busy),
   - a per-pass table of fragment/vertex/compute ms per frame. wgpu makes one
     Metal command buffer per bevy render-graph pass, so the command buffer's
-    label *is* the pass name — the table joins `metal-gpu-intervals` to
+    label *is* the name oof the graphics pass — the table joins `metal-gpu-intervals` to
     `metal-application-command-buffer-submissions` on `cmdbuffer-id`.
     (`metal-object-label` is NOT used: encoder labels only cover the start of
     a trace and object ids are recycled.)
